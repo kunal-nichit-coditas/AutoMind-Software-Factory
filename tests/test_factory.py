@@ -132,3 +132,9 @@ def test_two_answers_then_forced_assumption(tmp_path):
     assert status == "DELIVERED" and asked == ["a?", "b?"]
     attempts = [e["attempt"] for e in ev if e["type"] == "station_started" and e["station"] == "spec"]
     assert attempts == sorted(set(attempts))
+
+
+def test_no_files_on_first_attempt_can_still_add_tests(tmp_path):
+    status, run_dir, _ = run_with(tmp_path, {**BASE, "code": ["Sorry, here you go:", GOOD], "review": ["VERDICT: APPROVE"]})
+    assert status == "DELIVERED"
+    assert (run_dir / "app" / "test_main.py").exists()

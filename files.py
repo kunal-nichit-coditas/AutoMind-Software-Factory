@@ -22,10 +22,18 @@ def parse_file_blocks(text: str) -> dict[str, str]:
 
 
 def _clean_content(content: str) -> str:
-    """Drop a surrounding ``` fence if present; end with exactly one newline."""
+    """Remove markdown fences the LLM likes to add; end with exactly one newline.
+
+    - Content opens with a fence: keep only what is inside it (drop any prose after it).
+    - Otherwise drop a trailing lone fence (left over when the whole reply was fenced).
+    """
     lines = content.strip("\n").split("\n")
-    if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
-        lines = lines[1:-1]
+    if lines[0].startswith("```"):
+        inside = lines[1:]
+        closing = next((i for i, line in enumerate(inside) if line.strip() == "```"), len(inside))
+        lines = inside[:closing]
+    elif lines[-1].strip() == "```":
+        lines = lines[:-1]
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -41,6 +49,8 @@ def safe_path(root: Path, rel_path: str) -> Path:
         raise ValueError(f"absolute path not allowed: {rel_path}")
     if ".." in windows_path.parts:
         raise ValueError(f"'..' not allowed in path: {rel_path}")
+    if not windows_path.parts:  # "", "." or "./" would mean the root folder itself
+        raise ValueError(f"path names no file: {rel_path!r}")
     return root / rel_path
 
 
@@ -85,11 +95,15 @@ def clear_source_files(root: Path) -> list[str]:
 
 
 def read_tree(root: Path) -> str:
-    """Render all files under root (except README.md) back into file blocks."""
+    """Render all text files under root (except README.md) back into file blocks."""
     chunks = []
     for path in _source_paths(root):
         rel_path = path.relative_to(root).as_posix()
-        if rel_path == "README.md":
+        data = path.read_bytes()
+        if rel_path == "README.md" or b"\0" in data:  # a NUL byte means a binary file: skip it
             continue
-        chunks.append(f"=== FILE: {rel_path} ===\n{path.read_text(encoding='utf-8')}")
+        text = data.decode("utf-8", errors="replace")  # never crash on a non-UTF-8 file
+        if not text.endswith("\n"):
+            text += "\n"  # so the next FILE header starts on its own line
+        chunks.append(f"=== FILE: {rel_path} ===\n{text}")
     return "".join(chunks)

@@ -89,3 +89,17 @@ def test_syntax_error_in_tests_counts_as_failed(tmp_path):
     (run.app_dir / "test_bad.py").write_text("def test_x(:\n", encoding="utf-8")
     r = s4_test.run_tests(run, attempt=1)
     assert r.ok is False and r.failed >= 1
+
+
+def test_fix_mode_accepts_tests_when_none_exist_yet(tmp_path):
+    run = Run.create("x", FakeLLM({"code": [GOOD]}), tmp_path, echo=False)
+    written = s3_code.write_code(run, "s", "p", attempt=2, feedback="Your last reply contained no files.")
+    assert sorted(written) == ["main.py", "test_main.py"]
+    assert "No test files exist yet" in run.ask.calls[-1][1]  # the coder is told to add tests
+
+
+def test_fix_mode_still_refuses_pytest_config_without_tests(tmp_path):
+    reply = GOOD + "=== FILE: conftest.py ===\nx = 1\n"
+    run = Run.create("x", FakeLLM({"code": [reply]}), tmp_path, echo=False)
+    written = s3_code.write_code(run, "s", "p", attempt=2, feedback="no files")
+    assert "conftest.py" not in written and not (run.app_dir / "conftest.py").exists()

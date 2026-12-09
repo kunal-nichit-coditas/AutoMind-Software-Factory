@@ -24,6 +24,10 @@ FIX_INSTRUCTION = (
     "Change the program to address the feedback above. You may not change test files. "
     "Reply with the full program files again, in the same format."
 )
+NO_TESTS_YET_INSTRUCTION = (
+    "Address the feedback above. No test files exist yet, so reply with the full program "
+    "files AND the test files, in the same format."
+)
 
 
 PYTEST_CONFIG_FILES = {"conftest.py", "pytest.ini", "setup.cfg", "tox.ini", "pyproject.toml"}
@@ -33,17 +37,21 @@ def write_code(run: Run, spec: str, plan: str, attempt: int, feedback: str | Non
     """Ask the coder for files and write them. With feedback, tests are frozen and source is replaced."""
     run.log.emit("station_started", station="code", attempt=attempt)
     fix_mode = feedback is not None
+    tests_exist = any(run.app_dir.rglob("test_*.py"))
     prompt = f"Spec:\n{spec}\n\nPlan:\n{plan}\n"
     if fix_mode:
         current = files.read_tree(run.app_dir)  # read before clearing
-        prompt += f"\nCurrent files:\n{current}\n\nFeedback:\n{feedback}\n\n{FIX_INSTRUCTION}"
+        instruction = FIX_INSTRUCTION if tests_exist else NO_TESTS_YET_INSTRUCTION
+        prompt += f"\nCurrent files:\n{current}\n\nFeedback:\n{feedback}\n\n{instruction}"
     reply = run.call_llm("code", SYSTEM, prompt)
     parsed = files.parse_file_blocks(reply)
     refused: list[str] = []
     if fix_mode:
-        # Fix mode: no test files at all (new ones could weaken the suite) and no pytest config.
+        # Fix mode: no pytest config, and no test files once tests exist (new ones could weaken
+        # the suite). If no test file was ever written (say the first reply had no files),
+        # the coder may still add the tests.
         for name in list(parsed):
-            if files.is_test_file(name):
+            if files.is_test_file(name) and tests_exist:
                 run.log.emit("decision", text=f"refused to overwrite frozen test {name}")
             elif PurePosixPath(name.replace("\\", "/")).name in PYTEST_CONFIG_FILES:
                 run.log.emit("decision", text=f"refused pytest config file {name} in fix mode")
