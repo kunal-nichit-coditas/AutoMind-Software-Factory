@@ -178,7 +178,16 @@ def _run_cycle(run: Run, request: str, human: HumanAsk | None, approve_spec: Che
 
 
 def _write_factory_log(run: Run, status: str) -> None:
-    lines = [events.format_event(e) for e in run.log.since(0)]
+    """factory-log.md: one timed line per event; finished stations also show how long they took."""
+    lines = []
+    started_at: dict[str, float] = {}  # station -> time of its latest station_started
+    for e in run.log.since(0):
+        line = time.strftime("%H:%M:%S", time.localtime(e["t"])) + " " + events.format_event(e)
+        if e["type"] == "station_started":
+            started_at[e["station"]] = e["t"]
+        elif e["type"] == "station_finished" and e["station"] in started_at:
+            line += f" (took {e['t'] - started_at[e['station']]:.1f}s)"
+        lines.append(line)
     run.save("factory-log.md", "\n".join(lines) + f"\n\nFinal status: {status}\n")
 
 

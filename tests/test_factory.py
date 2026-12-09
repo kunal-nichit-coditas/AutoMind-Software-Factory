@@ -138,3 +138,12 @@ def test_no_files_on_first_attempt_can_still_add_tests(tmp_path):
     status, run_dir, _ = run_with(tmp_path, {**BASE, "code": ["Sorry, here you go:", GOOD], "review": ["VERDICT: APPROVE"]})
     assert status == "DELIVERED"
     assert (run_dir / "app" / "test_main.py").exists()
+
+
+def test_factory_log_has_times_and_station_durations(tmp_path):
+    import re
+    _, run_dir, _ = run_with(tmp_path, {**BASE, "code": [GOOD], "review": ["VERDICT: APPROVE"]})
+    lines = (run_dir / "factory-log.md").read_text(encoding="utf-8").split("\n\nFinal status")[0].splitlines()
+    assert lines and all(re.match(r"\d\d:\d\d:\d\d ", line) for line in lines)
+    finished = [line for line in lines if "SPEC passed" in line]
+    assert len(finished) == 1 and re.search(r"\(took \d+(\.\d)?s\)$", finished[0])

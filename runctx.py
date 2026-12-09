@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 from events import EventLog
-from llm import Ask
+from llm import MAX_RETRIES, RETRY_WAIT_SECONDS, Ask, RateLimited
 
 
 class Run:
@@ -31,12 +31,23 @@ class Run:
 
     def call_llm(self, station: str, system: str, prompt: str) -> str:
         """Ask the model, keep a readable transcript, log the call."""
-        reply = self.ask(station, system, prompt)
+        reply = self._ask_with_retries(station, system, prompt)
         self._llm_calls += 1
         rel_path = f"llm-calls/{self._llm_calls:02d}-{station}.md"
         self.save(rel_path, f"## System\n\n{system}\n\n## Prompt\n\n{prompt}\n\n## Reply\n\n{reply}\n")
         self.log.emit("llm_call", station=station, file=rel_path)
         return reply
+
+    def _ask_with_retries(self, station: str, system: str, prompt: str) -> str:
+        """Wait and retry when rate limited, logging each wait so the dashboard shows it."""
+        for retry in range(1, MAX_RETRIES + 1):
+            try:
+                return self.ask(station, system, prompt)
+            except RateLimited:
+                self.log.emit("decision", text=f"rate limited by Gemini → waiting {RETRY_WAIT_SECONDS}s "
+                                               f"(retry {retry}/{MAX_RETRIES})")
+                time.sleep(RETRY_WAIT_SECONDS)
+        return self.ask(station, system, prompt)  # last try; a RateLimited error now ends the run
 
     def save(self, rel_path: str, text: str) -> str:
         path = self.run_dir / rel_path

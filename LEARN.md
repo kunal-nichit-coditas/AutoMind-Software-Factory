@@ -24,7 +24,7 @@ request -> [1 spec] -> [2 plan] -> [3 code] -> [4 test] -> [5 review] -> [6 pack
 | 2 plan | `stations/s2_plan.py` | Tech lead | `03-plan.md` |
 | 3 code | `stations/s3_code.py` | Developer | `app/` source + tests |
 | 4 test | `stations/s4_test.py` | CI server (no LLM) | `05-test-attempt-N.txt` |
-| 5 review | `stations/s5_review.py` | Code reviewer | `06-review.md` |
+| 5 review | `stations/s5_review.py` | Code reviewer | `06-review-1.md` (and `06-review-2.md` after a rework) |
 | 6 package | `stations/s6_package.py` | Release engineer | `app/README.md`, `dist/*.zip` |
 
 Each station file holds its own prompt near the top. Reading one file tells you exactly what
@@ -42,9 +42,11 @@ that station asks the AI.
    - `03-plan.md`: files, functions, and which acceptance criterion each test covers.
    - `app/`: the generated source and tests.
    - `05-test-attempt-1.txt` (and 2, 3 if tests failed): raw pytest output.
-   - `06-review.md`: the reviewer's notes, ending in `VERDICT: APPROVE` or `CHANGES_REQUESTED`.
+   - `06-review-1.md` (and `06-review-2.md` after a rework): the reviewer's notes, ending in
+     `VERDICT: APPROVE` or `CHANGES_REQUESTED`.
    - `dist/`: the zip, plus `app/README.md` written for the generated app.
-   - `factory-log.md`: every station, its timing, and every decision taken.
+   - `factory-log.md`: every step with its clock time, how long each station took, and every
+     decision taken.
    - `llm-calls/`: the exact prompt sent and reply received for each AI call. This is the most
      instructive folder.
 4. Run the result: `cd runs/<id>/app && python main.py`.
