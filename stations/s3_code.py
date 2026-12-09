@@ -1,4 +1,6 @@
 """Station 3: write the program and its tests (or fix the program when tests fail)."""
+from pathlib import PurePosixPath
+
 import files
 from runctx import Run
 
@@ -24,6 +26,9 @@ FIX_INSTRUCTION = (
 )
 
 
+PYTEST_CONFIG_FILES = {"conftest.py", "pytest.ini", "setup.cfg", "tox.ini", "pyproject.toml"}
+
+
 def write_code(run: Run, spec: str, plan: str, attempt: int, feedback: str | None = None) -> list[str]:
     """Ask the coder for files and write them. With feedback, tests are frozen and source is replaced."""
     run.log.emit("station_started", station="code", attempt=attempt)
@@ -33,14 +38,24 @@ def write_code(run: Run, spec: str, plan: str, attempt: int, feedback: str | Non
         current = files.read_tree(run.app_dir)  # read before clearing
         prompt += f"\nCurrent files:\n{current}\n\nTest output:\n{feedback}\n\n{FIX_INSTRUCTION}"
     reply = run.call_llm("code", SYSTEM, prompt)
-    if fix_mode:
-        files.clear_source_files(run.app_dir)
     parsed = files.parse_file_blocks(reply)
-    written, refused = files.write_files(run.app_dir, parsed, freeze_tests=fix_mode)
+    refused: list[str] = []
+    if fix_mode:
+        # Fix mode: no test files at all (new ones could weaken the suite) and no pytest config.
+        for name in list(parsed):
+            if files.is_test_file(name):
+                run.log.emit("decision", text=f"refused to overwrite frozen test {name}")
+            elif PurePosixPath(name.replace("\\", "/")).name in PYTEST_CONFIG_FILES:
+                run.log.emit("decision", text=f"refused pytest config file {name} in fix mode")
+            else:
+                continue
+            refused.append(name)
+            del parsed[name]
+        if parsed:
+            files.clear_source_files(run.app_dir)
+    written, refused_by_files = files.write_files(run.app_dir, parsed, freeze_tests=fix_mode)
+    refused += refused_by_files
     run.log.emit("files_written", station="code", written=written, refused=refused)
-    for name in refused:
-        if files.is_test_file(name):
-            run.log.emit("decision", text=f"refused to overwrite frozen test {name}")
     if not parsed:
         run.log.emit("decision", text="coder returned no files")
         run.log.emit("station_finished", station="code", status="failed")

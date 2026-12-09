@@ -20,15 +20,20 @@ class TestResult:
 
 def run_tests(run: Run, attempt: int, timeout: int = config.PYTEST_TIMEOUT) -> TestResult:
     run.log.emit("station_started", station="test", attempt=attempt)
+    # An ini file outside app/ stops pytest from finding the factory's own pytest.ini in a parent folder.
+    ini = run.run_dir / "pytest-run.ini"
+    ini.write_text("[pytest]\n", encoding="utf-8", newline="\n")
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+             "-c", str(ini), "--rootdir", str(run.app_dir)],
             cwd=run.app_dir, stdin=subprocess.DEVNULL, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=timeout,
         )
         output = proc.stdout + proc.stderr
-        passed = _count(r"(\d+) passed", output)
-        failed = _count(r"(\d+) (?:failed|error)", output)
+        summary = _summary_line(output)
+        passed = _count(r"(\d+) passed", summary)
+        failed = _count(r"(\d+) (?:failed|error)", summary)
         ok = proc.returncode == 0 and passed > 0
     except subprocess.TimeoutExpired:
         output, passed, failed, ok = f"TIMEOUT after {timeout}s", 0, 0, False
@@ -41,3 +46,9 @@ def run_tests(run: Run, attempt: int, timeout: int = config.PYTEST_TIMEOUT) -> T
 def _count(pattern: str, text: str) -> int:
     """Sum every number matched by the pattern (pytest prints e.g. '1 failed, 2 errors')."""
     return sum(int(n) for n in re.findall(pattern, text))
+
+
+def _summary_line(output: str) -> str:
+    """The last pytest summary line (the one ending in 'in 0.12s'); test output above it is ignored."""
+    lines = [l for l in output.splitlines() if re.search(r"\bin \d+(\.\d+)?s\b", l)]
+    return lines[-1] if lines else ""

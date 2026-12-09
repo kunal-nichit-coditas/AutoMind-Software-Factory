@@ -48,3 +48,44 @@ def test_run_tests_times_out(tmp_path):
     s3_code.write_code(run, "s", "p", attempt=1)
     r = s4_test.run_tests(run, attempt=1, timeout=3)
     assert r.ok is False and "TIMEOUT" in r.output
+
+
+def _fix_reply(tmp_path, reply):
+    fake = FakeLLM({"code": [BAD, reply]})
+    run = Run.create("x", fake, tmp_path, echo=False)
+    s3_code.write_code(run, "s", "p", attempt=1)
+    written = s3_code.write_code(run, "s", "p", attempt=2, feedback="1 failed")
+    return run, written
+
+
+def test_fix_mode_refuses_conftest(tmp_path):
+    run, written = _fix_reply(tmp_path, "=== FILE: main.py ===\nx = 1\n=== FILE: sub/conftest.py ===\nz = 1\n")
+    assert written == ["main.py"]
+    assert not (run.app_dir / "sub" / "conftest.py").exists()
+    assert any(e["type"] == "decision" and "sub/conftest.py" in e["text"] for e in run.log.since(0))
+
+
+def test_fix_mode_refuses_new_test_file(tmp_path):
+    run, written = _fix_reply(tmp_path, "=== FILE: main.py ===\nx = 1\n=== FILE: test_extra.py ===\ndef test_x(): pass\n")
+    assert written == ["main.py"]
+    assert not (run.app_dir / "test_extra.py").exists()
+
+
+def test_fix_mode_empty_reply_keeps_program(tmp_path):
+    run, written = _fix_reply(tmp_path, "sorry")
+    assert written == [] and (run.app_dir / "main.py").exists()
+
+
+def test_run_is_isolated_from_factory_files(tmp_path):
+    (tmp_path / "pytest.ini").write_text("[pytest]\npythonpath = .\n", encoding="utf-8")
+    (tmp_path / "secret_mod.py").write_text("X = 1\n", encoding="utf-8")
+    run = Run.create("x", FakeLLM({}), tmp_path / "runs", echo=False)
+    (run.app_dir / "test_leak.py").write_text("def test_leak():\n    import secret_mod\n", encoding="utf-8")
+    assert s4_test.run_tests(run, attempt=1).ok is False
+
+
+def test_syntax_error_in_tests_counts_as_failed(tmp_path):
+    run = Run.create("x", FakeLLM({}), tmp_path, echo=False)
+    (run.app_dir / "test_bad.py").write_text("def test_x(:\n", encoding="utf-8")
+    r = s4_test.run_tests(run, attempt=1)
+    assert r.ok is False and r.failed >= 1
