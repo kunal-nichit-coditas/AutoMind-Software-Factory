@@ -16,6 +16,7 @@ class Run:
         self.log = log
         self.ask = ask
         self._llm_calls = 0
+        self.code_attempts = 0  # counts code attempts across the whole run, so files never overwrite
 
     @classmethod
     def create(cls, request: str, ask: Ask, runs_dir: Path, echo: bool = True) -> "Run":

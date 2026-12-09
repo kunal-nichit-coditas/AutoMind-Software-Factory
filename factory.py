@@ -1,0 +1,220 @@
+"""The software factory: one request goes in, a tested, reviewed, zipped app comes out.
+
+Read `run_factory` top to bottom; it is the whole cycle:
+spec -> blocker handling -> optional approval -> plan -> test gate -> review gate -> package.
+"""
+import argparse
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Callable
+
+import config
+import events
+from llm import Ask, MissingKeyError, make_gemini_ask
+from runctx import Run
+from stations import s1_spec, s2_plan, s3_code, s4_test, s5_review, s6_package
+from stations.s4_test import TestResult
+
+HumanAsk = Callable[[str], str]                    # blocker question -> the person's answer
+Checkpoint = Callable[[str], tuple[str, str]]      # spec text -> (approve | edit | stop, feedback)
+
+NO_HUMAN_FEEDBACK = ("No human is available to answer. Make your best reasonable assumption, "
+                     "record it under Assumptions, and do not reply with BLOCKER.")
+MAX_QUESTIONS = 2
+FAKE_DELAY_SECONDS = 1.5  # per model call with --fake, so the dashboard is watchable
+
+
+# ---------------------------------------------------------------- terminal helpers
+
+def terminal_question(question: str) -> str:
+    print("The factory is blocked and needs one answer:")
+    print(question)
+    return input("> ")
+
+
+def terminal_checkpoint(spec: str) -> tuple[str, str]:
+    print("\n" + spec + "\n")
+    choice = input("Approve spec? [y]es / [n]o (stop) / [e]dit: ").strip().lower()
+    if choice.startswith("e"):
+        return "edit", input("What should change? ")
+    if choice.startswith("y"):
+        return "approve", ""
+    return "stop", ""
+
+
+# ---------------------------------------------------------------- the test gate
+
+def build_until_green(run: Run, spec: str, plan: str, feedback: str | None) -> TestResult | None:
+    """Code -> test, up to MAX_TEST_ATTEMPTS times. Returns the passing result, or None."""
+    max_attempts = config.MAX_TEST_ATTEMPTS
+    for n in range(1, max_attempts + 1):
+        run.code_attempts += 1  # run-wide number, so attempt files never overwrite each other
+        written = s3_code.write_code(run, spec, plan, run.code_attempts, feedback)
+        result = s4_test.run_tests(run, run.code_attempts) if written else None
+
+        if result and result.ok:
+            _save_last_passing(run)
+            run.log.emit("decision", text="tests passed → saved as last passing version")
+            return result
+
+        if n == max_attempts:
+            run.log.emit("decision", text=f"tests still failing after {max_attempts} attempts")
+            return None
+        if result:
+            total = result.passed + result.failed
+            run.log.emit("decision", text=f"tests failed {result.failed}/{total} → back to coder, attempt {n + 1} of {max_attempts}")
+            feedback = "Tests failed:\n" + result.output
+        else:
+            run.log.emit("decision", text=f"coder wrote no files → back to coder, attempt {n + 1} of {max_attempts}")
+            feedback = "Your last reply contained no files. Reply with === FILE: path === blocks."
+    return None
+
+
+def _save_last_passing(run: Run) -> None:
+    _replace_dir(run.app_dir, run.run_dir / "app-last-passing")
+
+
+def _restore_last_passing(run: Run) -> None:
+    _replace_dir(run.run_dir / "app-last-passing", run.app_dir)
+
+
+def _replace_dir(source: Path, target: Path) -> None:
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.copytree(source, target)
+
+
+# ---------------------------------------------------------------- the cycle
+
+def run_factory(request: str, ask: Ask, human: HumanAsk | None = None, approve_spec: Checkpoint | None = None,
+                runs_dir: Path = config.RUNS_DIR, echo: bool = True,
+                on_run_created: Callable[[Run], None] | None = None) -> str:
+    run = Run.create(request, ask, runs_dir, echo=echo)
+    if on_run_created:
+        on_run_created(run)
+    status = _run_cycle(run, request, human, approve_spec)
+    run.log.emit("run_finished", status=status)
+    _write_factory_log(run, status)
+    return status
+
+
+def _run_cycle(run: Run, request: str, human: HumanAsk | None, approve_spec: Checkpoint | None) -> str:
+    # 1. Spec
+    spec = s1_spec.make_spec(run, request)
+
+    # 2. Blocker handling: ask the human (at most twice), otherwise make assumptions
+    questions_asked = 0
+    while (question := s1_spec.blocker_question(spec)) is not None:
+        if human is None or questions_asked >= MAX_QUESTIONS:
+            run.log.emit("decision", text="no human answer available → factory will assume")
+            spec = s1_spec.make_spec(run, request, feedback=NO_HUMAN_FEEDBACK, attempt=questions_asked + 2)
+            if s1_spec.blocker_question(spec) is not None:
+                run.log.emit("decision", text="spec station could not proceed even with assumptions")
+                return "BLOCKED"
+            break
+        run.log.emit("checkpoint_waiting", kind="question", question=question, file="02-spec.md")
+        answer = human(question)
+        run.log.emit("checkpoint_answered", kind="question", decision="answered", feedback=answer)
+        questions_asked += 1
+        spec = s1_spec.make_spec(run, request, feedback="Answer from the human: " + answer, attempt=questions_asked + 1)
+
+    # 3. Optional approval (only when asked for with --approve-spec)
+    if approve_spec is not None:
+        spec_attempt = questions_asked + 1
+        while True:
+            run.log.emit("checkpoint_waiting", kind="approve_spec", question="", file="02-spec.md")
+            decision, feedback = approve_spec(spec)
+            run.log.emit("checkpoint_answered", kind="approve_spec", decision=decision, feedback=feedback)
+            if decision == "stop":
+                return "STOPPED_BY_USER"
+            if decision == "approve":
+                break
+            spec_attempt += 1
+            spec = s1_spec.make_spec(run, request, feedback=feedback, attempt=spec_attempt)
+
+    # 4. Plan
+    plan = s2_plan.make_plan(run, spec)
+
+    # 5. Test gate: code until the tests pass, or give up
+    result = build_until_green(run, spec, plan, feedback=None)
+    if result is None:
+        return "FAILED_TESTS"
+
+    # 6. Review gate: one rework round at most
+    verdict, review_text = s5_review.review(run, spec, result.output, round_no=1)
+    status = "DELIVERED"
+    if verdict != "APPROVE" and config.MAX_REVIEW_REWORKS >= 1:
+        run.log.emit("decision", text="reviewer requested changes → one rework round")
+        reworked = build_until_green(run, spec, plan, feedback=review_text)
+        if reworked is None:
+            _restore_last_passing(run)
+            run.log.emit("decision", text="rework broke the tests → restored last passing version")
+            status = "DELIVERED_WITH_REVIEW_NOTES"
+        else:
+            verdict, _ = s5_review.review(run, spec, reworked.output, round_no=2)
+            status = "DELIVERED" if verdict == "APPROVE" else "DELIVERED_WITH_REVIEW_NOTES"
+    elif verdict != "APPROVE":
+        status = "DELIVERED_WITH_REVIEW_NOTES"
+
+    # 7. Package
+    s6_package.package(run, spec)
+    return status
+
+
+def _write_factory_log(run: Run, status: str) -> None:
+    lines = [events.format_event(e) for e in run.log.since(0)]
+    run.save("factory-log.md", "\n".join(lines) + f"\n\nFinal status: {status}\n")
+
+
+# ---------------------------------------------------------------- command line
+
+def main(argv: list[str] | None = None) -> int:
+    sys.stdout.reconfigure(errors="replace")
+    parser = argparse.ArgumentParser(description="Software factory: request in, tested app out.")
+    parser.add_argument("request", nargs="?", help="what to build")
+    parser.add_argument("--ui", action="store_true", help="run with the browser dashboard")
+    parser.add_argument("--auto", action="store_true", help="never ask the human; assume instead")
+    parser.add_argument("--replay", metavar="RUN_DIR", help="replay a finished run in the dashboard")
+    parser.add_argument("--speed", type=float, default=1.0, help="replay speed")
+    parser.add_argument("--approve-spec", action="store_true", help="pause for approval of the spec")
+    parser.add_argument("--fake", action="store_true", help="scripted model, no key needed")
+    args = parser.parse_args(argv)
+
+    if args.ui or args.replay:
+        print("The dashboard is coming in a later task.")
+        return 1
+    if not args.request:
+        parser.error("a request is required, e.g. python factory.py \"a tip calculator\"")
+
+    try:
+        ask = _fake_ask() if args.fake else make_gemini_ask()
+    except MissingKeyError as error:
+        print(error)
+        return 2
+
+    status = run_factory(
+        args.request, ask,
+        human=None if args.auto else terminal_question,
+        approve_spec=terminal_checkpoint if args.approve_spec else None,
+        runs_dir=config.RUNS_DIR,
+    )
+    print(f"Final status: {status}")
+    return 0 if status.startswith("DELIVERED") else 1
+
+
+def _fake_ask() -> Ask:
+    """A scripted model for rehearsals; slowed down so a person can follow along."""
+    from tests.fakes import DEMO_REPLIES, FakeLLM
+    fake = FakeLLM(DEMO_REPLIES)
+
+    def ask(station: str, system: str, prompt: str) -> str:
+        time.sleep(FAKE_DELAY_SECONDS)
+        return fake(station, system, prompt)
+
+    return ask
+
+
+if __name__ == "__main__":
+    sys.exit(main())

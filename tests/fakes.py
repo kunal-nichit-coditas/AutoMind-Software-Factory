@@ -20,3 +20,12 @@ class FakeLLM:
 GOOD = "=== FILE: main.py ===\ndef add(a, b):\n    return a + b\n=== FILE: test_main.py ===\nfrom main import add\ndef test_add():\n    assert add(2, 3) == 5\n"
 BAD = GOOD.replace("return a + b", "return a - b")
 HANG = "=== FILE: main.py ===\nx = 1\n=== FILE: test_main.py ===\ndef test_hang():\n    while True: pass\n"
+
+# Replies for `python factory.py --fake`: the first code attempt fails, the second passes.
+DEMO_REPLIES = {
+    "spec": ["# Spec\nAC1: add works"],
+    "plan": ["main.py, test_main.py"],
+    "code": [BAD, GOOD],
+    "review": ["Looks right.\nVERDICT: APPROVE"],
+    "package": ["# Demo app\nRun: python main.py"],
+}

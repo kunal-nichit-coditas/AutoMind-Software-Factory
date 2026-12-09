@@ -1,0 +1,103 @@
+import config
+import events
+import factory
+from tests.fakes import BAD, GOOD, FakeLLM
+
+
+def never_ask(question):
+    raise AssertionError("factory asked a human without being blocked")
+
+
+def run_with(tmp_path, replies, human=never_ask, approve_spec=None):
+    status = factory.run_factory("expense splitter", FakeLLM(replies), human=human, approve_spec=approve_spec,
+                                 runs_dir=tmp_path, echo=False)
+    run_dir = next(tmp_path.iterdir())
+    return status, run_dir, events.EventLog.load(run_dir / "events.jsonl")
+
+
+BASE = {"spec": ["spec"], "plan": ["plan"], "package": ["# readme"]}
+
+
+def test_happy_path_delivered(tmp_path):
+    status, run_dir, ev = run_with(tmp_path, {**BASE, "code": [GOOD], "review": ["VERDICT: APPROVE"]})
+    assert status == "DELIVERED" and ev[-1] == {**ev[-1], "type": "run_finished", "status": "DELIVERED"}
+    assert any((run_dir / "dist").glob("*.zip")) and (run_dir / "factory-log.md").exists()
+
+
+def test_test_gate_loops_back_then_passes(tmp_path):
+    status, _, ev = run_with(tmp_path, {**BASE, "code": [BAD, GOOD], "review": ["VERDICT: APPROVE"]})
+    assert status == "DELIVERED"
+    assert any(e["type"] == "decision" and "attempt 2 of 3" in e["text"] for e in ev)
+
+
+def test_three_failures_stop_with_failed_tests(tmp_path):
+    status, run_dir, _ = run_with(tmp_path, {**BASE, "code": [BAD, BAD, BAD]})
+    assert status == "FAILED_TESTS" and not (run_dir / "dist").exists()
+
+
+def test_review_rework_then_approve(tmp_path):
+    status, _, _ = run_with(tmp_path, {**BASE, "code": [GOOD, GOOD], "review": ["VERDICT: CHANGES_REQUESTED", "VERDICT: APPROVE"]})
+    assert status == "DELIVERED"
+
+
+def test_rework_breaks_tests_restores_last_passing(tmp_path):
+    status, run_dir, _ = run_with(tmp_path, {**BASE, "code": [GOOD, BAD, BAD, BAD], "review": ["VERDICT: CHANGES_REQUESTED"]})
+    assert status == "DELIVERED_WITH_REVIEW_NOTES"
+    assert "return a + b" in (run_dir / "app" / "main.py").read_text(encoding="utf-8")
+
+
+def test_second_changes_requested_still_delivers_with_notes(tmp_path):
+    status, _, _ = run_with(tmp_path, {**BASE, "code": [GOOD, GOOD], "review": ["VERDICT: CHANGES_REQUESTED"] * 2})
+    assert status == "DELIVERED_WITH_REVIEW_NOTES"
+
+
+def test_no_human_pause_by_default(tmp_path):
+    status, _, ev = run_with(tmp_path, {**BASE, "code": [GOOD], "review": ["VERDICT: APPROVE"]})  # never_ask would raise
+    assert status == "DELIVERED" and not any(e["type"] == "checkpoint_waiting" for e in ev)
+
+
+def test_blocker_asks_human_once_then_continues(tmp_path):
+    asked = []
+    status, _, ev = run_with(tmp_path, {**BASE, "spec": ["BLOCKER: Which game?", "spec"], "code": [GOOD],
+                                        "review": ["VERDICT: APPROVE"]},
+                             human=lambda q: asked.append(q) or "tic tac toe")
+    assert status == "DELIVERED" and asked == ["Which game?"]
+    assert [e["feedback"] for e in ev if e["type"] == "checkpoint_answered"] == ["tic tac toe"]
+
+
+def test_blocker_without_human_makes_assumption(tmp_path):
+    fake = FakeLLM({**BASE, "spec": ["BLOCKER: Which game?", "spec"], "code": [GOOD], "review": ["VERDICT: APPROVE"]})
+    status = factory.run_factory("make something", fake, human=None, runs_dir=tmp_path, echo=False)
+    assert status == "DELIVERED"
+    assert factory.NO_HUMAN_FEEDBACK in [p for s, p in fake.calls if s == "spec"][1]
+
+
+def test_blocker_twice_without_human_ends_blocked(tmp_path):
+    status, _, _ = run_with(tmp_path, {"spec": ["BLOCKER: a?", "BLOCKER: b?"]}, human=None)
+    assert status == "BLOCKED"
+
+
+def test_opt_in_approval_stop(tmp_path):
+    status, _, _ = run_with(tmp_path, {"spec": ["spec"]}, approve_spec=lambda s: ("stop", ""))
+    assert status == "STOPPED_BY_USER"
+
+
+def test_opt_in_approval_edit_reruns_spec(tmp_path):
+    answers = iter([("edit", "add currency"), ("approve", "")])
+    status, _, ev = run_with(tmp_path, {**BASE, "spec": ["v1", "v2"], "code": [GOOD], "review": ["VERDICT: APPROVE"]},
+                             approve_spec=lambda s: next(answers))
+    assert status == "DELIVERED"
+    assert [e["decision"] for e in ev if e["type"] == "checkpoint_answered"] == ["edit", "approve"]
+
+
+def test_main_without_key_exits_2(monkeypatch, capsys):
+    monkeypatch.setattr(config, "get_api_key", lambda *a, **k: None)
+    assert factory.main(["hello"]) == 2
+    assert ".env" in capsys.readouterr().out
+
+
+def test_main_fake_runs_end_to_end(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "RUNS_DIR", tmp_path)
+    monkeypatch.setattr(factory, "FAKE_DELAY_SECONDS", 0)
+    assert factory.main(["--fake", "--auto", "demo"]) == 0
+    assert any((next(tmp_path.iterdir()) / "dist").glob("*.zip"))
