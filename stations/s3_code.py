@@ -21,7 +21,7 @@ Rules:
 - Cover every acceptance criterion in the spec with at least one test."""
 
 FIX_INSTRUCTION = (
-    "The tests failed. You may not change test files; change the program so the tests pass. "
+    "Change the program to address the feedback above. You may not change test files. "
     "Reply with the full program files again, in the same format."
 )
 
@@ -36,7 +36,7 @@ def write_code(run: Run, spec: str, plan: str, attempt: int, feedback: str | Non
     prompt = f"Spec:\n{spec}\n\nPlan:\n{plan}\n"
     if fix_mode:
         current = files.read_tree(run.app_dir)  # read before clearing
-        prompt += f"\nCurrent files:\n{current}\n\nTest output:\n{feedback}\n\n{FIX_INSTRUCTION}"
+        prompt += f"\nCurrent files:\n{current}\n\nFeedback:\n{feedback}\n\n{FIX_INSTRUCTION}"
     reply = run.call_llm("code", SYSTEM, prompt)
     parsed = files.parse_file_blocks(reply)
     refused: list[str] = []

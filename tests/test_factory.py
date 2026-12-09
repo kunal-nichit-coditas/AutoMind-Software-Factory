@@ -31,8 +31,9 @@ def test_test_gate_loops_back_then_passes(tmp_path):
 
 
 def test_three_failures_stop_with_failed_tests(tmp_path):
-    status, run_dir, _ = run_with(tmp_path, {**BASE, "code": [BAD, BAD, BAD]})
+    status, run_dir, ev = run_with(tmp_path, {**BASE, "code": [BAD, BAD, BAD]})
     assert status == "FAILED_TESTS" and not (run_dir / "dist").exists()
+    assert ev[-1]["type"] == "run_finished" and ev[-1]["status"] == "FAILED_TESTS"
 
 
 def test_review_rework_then_approve(tmp_path):
@@ -41,8 +42,10 @@ def test_review_rework_then_approve(tmp_path):
 
 
 def test_rework_breaks_tests_restores_last_passing(tmp_path):
-    status, run_dir, _ = run_with(tmp_path, {**BASE, "code": [GOOD, BAD, BAD, BAD], "review": ["VERDICT: CHANGES_REQUESTED"]})
+    status, run_dir, ev = run_with(tmp_path, {**BASE, "code": [GOOD, BAD, BAD, BAD], "review": ["VERDICT: CHANGES_REQUESTED"]})
     assert status == "DELIVERED_WITH_REVIEW_NOTES"
+    assert ev[-1]["type"] == "run_finished" and ev[-1]["status"] == "DELIVERED_WITH_REVIEW_NOTES"
+    assert any(e["type"] == "decision" and e["text"] == "rework broke the tests → restored last passing version" for e in ev)
     assert "return a + b" in (run_dir / "app" / "main.py").read_text(encoding="utf-8")
 
 
@@ -101,3 +104,31 @@ def test_main_fake_runs_end_to_end(monkeypatch, tmp_path):
     monkeypatch.setattr(factory, "FAKE_DELAY_SECONDS", 0)
     assert factory.main(["--fake", "--auto", "demo"]) == 0
     assert any((next(tmp_path.iterdir()) / "dist").glob("*.zip"))
+
+
+def test_rework_passes_review_text_to_coder_and_keeps_tests(tmp_path):
+    fake = FakeLLM({**BASE, "code": [GOOD, GOOD], "review": ["Rename things.\nVERDICT: CHANGES_REQUESTED", "VERDICT: APPROVE"]})
+    status = factory.run_factory("expense splitter", fake, human=None, runs_dir=tmp_path, echo=False)
+    run_dir = next(tmp_path.iterdir())
+    code_prompts = [p for s, p in fake.calls if s == "code"]
+    assert status == "DELIVERED" and "Rename things." in code_prompts[1] and "all tests currently pass" in code_prompts[1]
+    assert (run_dir / "app" / "test_main.py").read_text(encoding="utf-8") == GOOD.split("=== FILE: test_main.py ===\n")[1]
+
+
+def test_crash_is_logged_then_reraised(tmp_path):
+    import pytest
+    with pytest.raises(AssertionError):
+        factory.run_factory("x", FakeLLM({"spec": ["spec"]}), human=None, runs_dir=tmp_path, echo=False)
+    run_dir = next(tmp_path.iterdir())
+    ev = events.EventLog.load(run_dir / "events.jsonl")
+    assert ev[-1]["type"] == "run_finished" and ev[-1]["status"] == "CRASHED"
+    assert "run crashed: AssertionError" in ev[-2]["text"] and (run_dir / "factory-log.md").exists()
+
+
+def test_two_answers_then_forced_assumption(tmp_path):
+    asked = []
+    replies = {**BASE, "spec": ["BLOCKER: a?", "BLOCKER: b?", "BLOCKER: c?", "spec"], "code": [GOOD], "review": ["VERDICT: APPROVE"]}
+    status, _, ev = run_with(tmp_path, replies, human=lambda q: asked.append(q) or "ans")
+    assert status == "DELIVERED" and asked == ["a?", "b?"]
+    attempts = [e["attempt"] for e in ev if e["type"] == "station_started" and e["station"] == "spec"]
+    assert attempts == sorted(set(attempts))

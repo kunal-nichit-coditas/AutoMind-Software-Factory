@@ -25,7 +25,7 @@ def run_tests(run: Run, attempt: int, timeout: int = config.PYTEST_TIMEOUT) -> T
     ini.write_text("[pytest]\n", encoding="utf-8", newline="\n")
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+            [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
              "-c", str(ini), "--rootdir", str(run.app_dir)],
             cwd=run.app_dir, stdin=subprocess.DEVNULL, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=timeout,

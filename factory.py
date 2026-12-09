@@ -94,7 +94,13 @@ def run_factory(request: str, ask: Ask, human: HumanAsk | None = None, approve_s
     run = Run.create(request, ask, runs_dir, echo=echo)
     if on_run_created:
         on_run_created(run)
-    status = _run_cycle(run, request, human, approve_spec)
+    try:
+        status = _run_cycle(run, request, human, approve_spec)
+    except Exception as error:
+        run.log.emit("decision", text=f"run crashed: {type(error).__name__}: {error}")
+        run.log.emit("run_finished", status="CRASHED")
+        _write_factory_log(run, "CRASHED")
+        raise
     run.log.emit("run_finished", status=status)
     _write_factory_log(run, status)
     return status
@@ -102,6 +108,7 @@ def run_factory(request: str, ask: Ask, human: HumanAsk | None = None, approve_s
 
 def _run_cycle(run: Run, request: str, human: HumanAsk | None, approve_spec: Checkpoint | None) -> str:
     # 1. Spec
+    spec_attempt = 1  # one counter for the whole spec phase, so attempt numbers never repeat
     spec = s1_spec.make_spec(run, request)
 
     # 2. Blocker handling: ask the human (at most twice), otherwise make assumptions
@@ -109,7 +116,8 @@ def _run_cycle(run: Run, request: str, human: HumanAsk | None, approve_spec: Che
     while (question := s1_spec.blocker_question(spec)) is not None:
         if human is None or questions_asked >= MAX_QUESTIONS:
             run.log.emit("decision", text="no human answer available → factory will assume")
-            spec = s1_spec.make_spec(run, request, feedback=NO_HUMAN_FEEDBACK, attempt=questions_asked + 2)
+            spec_attempt += 1
+            spec = s1_spec.make_spec(run, request, feedback=NO_HUMAN_FEEDBACK, attempt=spec_attempt)
             if s1_spec.blocker_question(spec) is not None:
                 run.log.emit("decision", text="spec station could not proceed even with assumptions")
                 return "BLOCKED"
@@ -118,16 +126,17 @@ def _run_cycle(run: Run, request: str, human: HumanAsk | None, approve_spec: Che
         answer = human(question)
         run.log.emit("checkpoint_answered", kind="question", decision="answered", feedback=answer)
         questions_asked += 1
-        spec = s1_spec.make_spec(run, request, feedback="Answer from the human: " + answer, attempt=questions_asked + 1)
+        spec_attempt += 1
+        spec = s1_spec.make_spec(run, request, feedback="Answer from the human: " + answer, attempt=spec_attempt)
 
     # 3. Optional approval (only when asked for with --approve-spec)
     if approve_spec is not None:
-        spec_attempt = questions_asked + 1
         while True:
             run.log.emit("checkpoint_waiting", kind="approve_spec", question="", file="02-spec.md")
             decision, feedback = approve_spec(spec)
             run.log.emit("checkpoint_answered", kind="approve_spec", decision=decision, feedback=feedback)
             if decision == "stop":
+                run.log.emit("decision", text="human stopped the run at spec approval")
                 return "STOPPED_BY_USER"
             if decision == "approve":
                 break
@@ -144,19 +153,23 @@ def _run_cycle(run: Run, request: str, human: HumanAsk | None, approve_spec: Che
 
     # 6. Review gate: one rework round at most
     verdict, review_text = s5_review.review(run, spec, result.output, round_no=1)
-    status = "DELIVERED"
-    if verdict != "APPROVE" and config.MAX_REVIEW_REWORKS >= 1:
+    status = "DELIVERED" if verdict == "APPROVE" else "DELIVERED_WITH_REVIEW_NOTES"
+    if verdict == "APPROVE":
+        run.log.emit("decision", text="reviewer approved → packaging")
+    elif config.MAX_REVIEW_REWORKS >= 1:
         run.log.emit("decision", text="reviewer requested changes → one rework round")
-        reworked = build_until_green(run, spec, plan, feedback=review_text)
+        notes = "The reviewer requested changes (all tests currently pass). Address these review notes without breaking the tests:\n" + review_text
+        reworked = build_until_green(run, spec, plan, feedback=notes)
         if reworked is None:
             _restore_last_passing(run)
             run.log.emit("decision", text="rework broke the tests → restored last passing version")
-            status = "DELIVERED_WITH_REVIEW_NOTES"
         else:
             verdict, _ = s5_review.review(run, spec, reworked.output, round_no=2)
-            status = "DELIVERED" if verdict == "APPROVE" else "DELIVERED_WITH_REVIEW_NOTES"
-    elif verdict != "APPROVE":
-        status = "DELIVERED_WITH_REVIEW_NOTES"
+            if verdict == "APPROVE":
+                status = "DELIVERED"
+                run.log.emit("decision", text="reviewer approved the rework → packaging")
+            else:
+                run.log.emit("decision", text="reviewer still requests changes → delivering with review notes")
 
     # 7. Package
     s6_package.package(run, spec)
@@ -171,7 +184,8 @@ def _write_factory_log(run: Run, status: str) -> None:
 # ---------------------------------------------------------------- command line
 
 def main(argv: list[str] | None = None) -> int:
-    sys.stdout.reconfigure(errors="replace")
+    if getattr(sys.stdout, "reconfigure", None):
+        sys.stdout.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(description="Software factory: request in, tested app out.")
     parser.add_argument("request", nargs="?", help="what to build")
     parser.add_argument("--ui", action="store_true", help="run with the browser dashboard")
