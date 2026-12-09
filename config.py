@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 
 BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
-MODEL = "gemini-2.5-flash"  # placeholder; confirmed against the live model list later
+MODEL = "gemini-3.5-flash"  # confirmed against the live model list; gemini-2.5-flash now 404s for new keys
 API_KEY_NAME = "GEMINI_API_KEY"
 
 MAX_TEST_ATTEMPTS = 3
