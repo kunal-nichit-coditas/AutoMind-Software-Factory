@@ -56,7 +56,7 @@ One recorded real run is kept in `demo-runs/expense-splitter/`.
 
 ```
 cd runs/<run-id>/app
-python main.py
+python main.py      # some apps need arguments; see the generated app/README.md
 python -m pytest -q      # its tests
 ```
 
