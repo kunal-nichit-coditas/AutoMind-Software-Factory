@@ -198,8 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.replay:
-        print("Replay is coming in a later task.")
-        return 1
+        return replay_run(args)
     if args.ui:
         return serve_dashboard(args)
     if not args.request:
@@ -221,24 +220,51 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if status.startswith("DELIVERED") else 1
 
 
-def serve_dashboard(args: argparse.Namespace) -> int:
-    """`--ui`: serve the browser dashboard; runs start from the page (or from the command line)."""
+def replay_run(args: argparse.Namespace) -> int:
+    """`--replay DIR`: play a saved run back in the terminal, or in the dashboard with `--ui`. No key needed."""
+    from replay import replay
+
+    run_dir = Path(args.replay)
+    if args.ui:
+        def start_run(request: str, dash) -> None:  # the request box is ignored in replay mode
+            dash.attach_replay(events.EventLog(None, echo=True), run_dir)
+            replay(run_dir, dash.log, args.speed)
+
+        if not (run_dir / "events.jsonl").is_file():
+            print(f"no events.jsonl in {run_dir} - is it a run folder?")
+            return 1
+        return serve_dashboard(args, start_run, autostart="replay")
+    try:
+        status = replay(run_dir, events.EventLog(None, echo=True), args.speed)
+    except FileNotFoundError as error:
+        print(error)
+        return 1
+    print(f"Final status: {status}")
+    return 0 if status.startswith("DELIVERED") else 1
+
+
+def serve_dashboard(args: argparse.Namespace, start_run=None, autostart: str | None = None) -> int:
+    """`--ui`: serve the browser dashboard; runs start from the page (or from the command line).
+
+    Replay passes its own `start_run` and an `autostart` text, so no key is needed.
+    """
     import webbrowser
     from dashboard import Dashboard
 
-    try:
-        ask = None if args.fake else make_gemini_ask()  # check the key before serving anything
-    except MissingKeyError as error:
-        print(error)
-        return 2
+    if start_run is None:
+        try:
+            ask = None if args.fake else make_gemini_ask()  # check the key before serving anything
+        except MissingKeyError as error:
+            print(error)
+            return 2
 
-    def start_run(request: str, dash: Dashboard) -> None:
-        run_factory(
-            request, _fake_ask() if args.fake else ask,  # a fresh scripted model for every fake run
-            human=None if args.auto else dash.ask_human,
-            approve_spec=dash.checkpoint if args.approve_spec else None,
-            on_run_created=dash.attach,
-        )
+        def start_run(request: str, dash: Dashboard) -> None:
+            run_factory(
+                request, _fake_ask() if args.fake else ask,  # a fresh scripted model for every fake run
+                human=None if args.auto else dash.ask_human,
+                approve_spec=dash.checkpoint if args.approve_spec else None,
+                on_run_created=dash.attach,
+            )
 
     dash = Dashboard(start_run, approve_spec=args.approve_spec)
     try:
@@ -253,7 +279,9 @@ def serve_dashboard(args: argparse.Namespace) -> int:
     url = f"http://{config.UI_HOST}:{config.UI_PORT}/"
     print(f"Dashboard: {url}   (press Ctrl+C to stop)")
     webbrowser.open(url)
-    if args.request:
+    if autostart:
+        dash.start(autostart)
+    elif args.request:
         dash.start(args.request)
     try:
         while True:

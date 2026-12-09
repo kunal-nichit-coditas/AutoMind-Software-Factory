@@ -40,6 +40,7 @@ class Dashboard:
         self.run_dir: Path | None = None
         self.running = False
         self.replay = False
+        self.default_request = DEFAULT_REQUEST
         self.run_number = 0  # lets the page notice that a new run replaced the old one
         self._answers: queue.Queue[tuple[str, str]] = queue.Queue()
         self._waiting_for: str | None = None  # "approve_spec" or "question" while the run waits
@@ -51,6 +52,14 @@ class Dashboard:
         """Point the dashboard at a freshly created run (passed as `on_run_created`)."""
         with self._lock:
             self.log, self.run_dir = run.log, run.run_dir
+
+    def attach_replay(self, log: EventLog, run_dir: Path) -> None:
+        """Point the dashboard at a recorded run folder (read-only) for replay mode."""
+        request_file = run_dir / "01-request.md"
+        with self._lock:
+            self.log, self.run_dir, self.replay = log, run_dir, True
+            if request_file.is_file():
+                self.default_request = request_file.read_text(encoding="utf-8").strip()
 
     def checkpoint(self, spec: str) -> tuple[str, str]:
         """Spec approval: wait for the page to answer approve / edit / stop."""
@@ -129,7 +138,7 @@ class Dashboard:
 
     def state(self) -> dict:
         return {"running": self.running, "replay": self.replay,
-                "approve_spec": self.approve_spec, "default_request": DEFAULT_REQUEST}
+                "approve_spec": self.approve_spec, "default_request": self.default_request}
 
     def serve(self, host: str, port: int) -> ThreadingHTTPServer:
         """Start the web server in a daemon thread and return it. Port 0 picks a free port."""
