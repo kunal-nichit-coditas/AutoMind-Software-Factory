@@ -17,13 +17,17 @@ Decide on your own. Do not ask the user questions. When the request leaves somet
 
 Keep the scope small enough to build and test in one go: a handful of acceptance criteria (about 3 to 7).
 
+Avoid nondeterminism in acceptance criteria. If the program uses randomness or the current time, it must be injectable or seedable (for example a seed or a clock passed in), so tests are deterministic.
+
 Technical limit: the program is a command-line program written in standard-library Python only, with the entry point main.py. If the request needs more (a web app, a database, a GUI, third-party packages), narrow it to the core logic that fits this limit and list the rest under Out of scope.
 
 Exception, used rarely: if the request is so unclear that no reasonable assumption allows a spec (for example it names no program at all), reply with exactly one line and nothing else:
 BLOCKER: <one question>
-Do not use BLOCKER just because details are missing; assume instead."""
+Do not use BLOCKER just because details are missing; assume instead.
 
-_BLOCKER = re.compile(r"^BLOCKER:\s*(.+)$")
+Reply with the spec only: no preamble, no wrapping code fence."""
+
+_BLOCKER = re.compile(r"^[*#\s]*BLOCKER:\**\s*(.+)$")
 
 
 def make_spec(run: Run, request: str, feedback: str | None = None, attempt: int = 1) -> str:
@@ -47,6 +51,6 @@ def blocker_question(spec_text: str) -> str | None:
     """If the model replied `BLOCKER: <question>` on its first non-blank line, return the question."""
     for line in spec_text.splitlines():
         if line.strip():
-            match = _BLOCKER.match(line.strip())
+            match = _BLOCKER.match(line.strip())  # also accepts "**BLOCKER:**" and "# BLOCKER:"
             return match.group(1).strip() if match else None
     return None

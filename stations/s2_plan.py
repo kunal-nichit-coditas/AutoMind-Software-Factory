@@ -10,7 +10,10 @@ Write the plan in Markdown with these parts:
 
 Design rule: keep logic and input/output apart. All logic lives in functions that take arguments and return values. input() and print() appear only inside main(). This way tests call the logic functions directly and never wait for keyboard input.
 
-Use the Python standard library only. Do not write the code itself, only the plan."""
+main.py must end with: if __name__ == "__main__": main()
+Importing main.py must have no side effects (tests do `from main import ...`), so nothing runs at import time except definitions.
+
+Use the Python standard library only. Do not write the code itself.\n\nReply with the plan only: no preamble, no wrapping code fence."""
 
 
 def make_plan(run: Run, spec: str) -> str:
