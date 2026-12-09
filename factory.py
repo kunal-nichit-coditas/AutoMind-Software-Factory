@@ -196,9 +196,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fake", action="store_true", help="scripted model, no key needed")
     args = parser.parse_args(argv)
 
-    if args.ui or args.replay:
-        print("The dashboard is coming in a later task.")
+    if args.replay:
+        print("Replay is coming in a later task.")
         return 1
+    if args.ui:
+        return serve_dashboard(args)
     if not args.request:
         parser.error("a request is required, e.g. python factory.py \"a tip calculator\"")
 
@@ -216,6 +218,47 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"Final status: {status}")
     return 0 if status.startswith("DELIVERED") else 1
+
+
+def serve_dashboard(args: argparse.Namespace) -> int:
+    """`--ui`: serve the browser dashboard; runs start from the page (or from the command line)."""
+    import webbrowser
+    from dashboard import Dashboard
+
+    try:
+        ask = None if args.fake else make_gemini_ask()  # check the key before serving anything
+    except MissingKeyError as error:
+        print(error)
+        return 2
+
+    def start_run(request: str, dash: Dashboard) -> None:
+        run_factory(
+            request, _fake_ask() if args.fake else ask,  # a fresh scripted model for every fake run
+            human=None if args.auto else dash.ask_human,
+            approve_spec=dash.checkpoint if args.approve_spec else None,
+            on_run_created=dash.attach,
+        )
+
+    dash = Dashboard(start_run, approve_spec=args.approve_spec)
+    try:
+        server = dash.serve(config.UI_HOST, config.UI_PORT)
+    except OSError:
+        print(f"port {config.UI_PORT} is busy — close the other factory window or change UI_PORT in config.py")
+        return 1
+
+    url = f"http://{config.UI_HOST}:{config.UI_PORT}/"
+    print(f"Dashboard: {url}   (press Ctrl+C to stop)")
+    webbrowser.open(url)
+    if args.request:
+        dash.start(args.request)
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("Stopping the dashboard.")
+    finally:
+        server.shutdown()
+    return 0
 
 
 def _fake_ask() -> Ask:

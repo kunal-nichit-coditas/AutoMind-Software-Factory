@@ -1,0 +1,670 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Software Factory</title>
+<style>
+  /* One page, no external files. Sized for a projector: nothing smaller than 18px. */
+  :root {
+    --bg: #f4f5f7;
+    --panel: #ffffff;
+    --ink: #1c2430;
+    --muted: #5f6877;
+    --line: #c8cdd5;
+    --gap: 40px;
+
+    --run: #1d4ed8;   --run-bg: #eaf1ff;
+    --pass: #15803d;  --pass-bg: #e9f8ef;
+    --fail: #b91c1c;  --fail-bg: #fdeeee;
+    --you: #b45309;   --you-bg: #fff4e0;
+    --loop: #c2410c;
+  }
+  * { box-sizing: border-box; }
+  html { font-size: 20px; }
+  body {
+    margin: 0; padding: 24px 36px 48px;
+    background: var(--bg); color: var(--ink);
+    font-family: "Segoe UI", system-ui, -apple-system, Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.4;
+  }
+  h1, h2, h3 { margin: 0; }
+  button { font: inherit; cursor: pointer; }
+  button:disabled { cursor: default; opacity: 0.55; }
+  pre, code, textarea, .mono { font-family: Consolas, "Cascadia Mono", Menlo, monospace; }
+  [hidden] { display: none !important; }
+
+  /* ---------- header and start box */
+  header { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; margin-bottom: 18px; }
+  header h1 { font-size: 34px; letter-spacing: 0.2px; }
+  .pill {
+    padding: 4px 16px; border-radius: 999px; font-size: 18px; font-weight: 600;
+    background: #e3e6eb; color: var(--muted);
+  }
+  .pill.running { background: var(--run-bg); color: var(--run); }
+  .pill.finished { background: #e3e6eb; color: var(--ink); }
+  .replay-badge {
+    padding: 4px 14px; border-radius: 6px; font-size: 18px; font-weight: 800; letter-spacing: 2px;
+    background: #6d28d9; color: #fff;
+  }
+  .clock { margin-left: auto; font-size: 22px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .offline { color: var(--fail); font-weight: 600; font-size: 18px; }
+
+  .start { display: flex; gap: 14px; align-items: stretch; flex-wrap: wrap; }
+  .start label { flex-basis: 100%; font-weight: 600; color: var(--muted); font-size: 18px; }
+  .start input {
+    flex: 1 1 500px; font: inherit; font-size: 22px; padding: 12px 16px;
+    border: 2px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--ink);
+  }
+  .start input:focus { outline: none; border-color: var(--run); }
+  .primary {
+    padding: 12px 32px; font-size: 22px; font-weight: 700; border: none; border-radius: 10px;
+    background: var(--run); color: #fff;
+  }
+  .hint { margin-top: 8px; color: var(--muted); font-size: 18px; }
+  .error { color: var(--fail); font-weight: 600; }
+
+  /* ---------- final status banner */
+  .banner {
+    margin-top: 22px; padding: 18px 26px; border-radius: 12px; color: #fff;
+    display: flex; align-items: baseline; gap: 24px; flex-wrap: wrap;
+  }
+  .banner .status { font-size: 34px; font-weight: 800; letter-spacing: 0.5px; }
+  .banner .why { font-size: 22px; }
+  .banner .where { flex-basis: 100%; font-size: 18px; opacity: 0.92; }
+  .banner.DELIVERED { background: #15803d; }
+  .banner.DELIVERED_WITH_REVIEW_NOTES { background: #0f766e; }
+  .banner.FAILED_TESTS { background: #b91c1c; }
+  .banner.STOPPED_BY_USER { background: #4b5563; }
+  .banner.BLOCKED { background: #b45309; }
+  .banner.CRASHED { background: #7e22ce; }
+
+  /* ---------- checkpoint: the factory needs a person */
+  .checkpoint {
+    margin-top: 22px; padding: 20px 26px; border-radius: 12px;
+    background: var(--you-bg); border: 3px solid var(--you);
+  }
+  .checkpoint h2 { font-size: 28px; color: var(--you); margin-bottom: 8px; }
+  .checkpoint .question { font-size: 24px; font-weight: 600; margin: 6px 0 14px; }
+  .checkpoint textarea {
+    width: 100%; min-height: 90px; font-size: 20px; padding: 10px 12px;
+    border: 2px solid var(--line); border-radius: 8px;
+  }
+  .checkpoint pre { max-height: 40vh; }
+  .actions { display: flex; gap: 14px; margin-top: 12px; flex-wrap: wrap; align-items: center; }
+  .btn { padding: 10px 24px; font-size: 20px; font-weight: 700; border-radius: 10px; border: 2px solid transparent; }
+  .btn.go { background: var(--pass); color: #fff; }
+  .btn.change { background: #fff; color: var(--you); border-color: var(--you); }
+  .btn.stop { background: #fff; color: var(--fail); border-color: var(--fail); }
+  .btn.send { background: var(--you); color: #fff; }
+
+  /* ---------- the production line */
+  .line-wrap { overflow-x: auto; margin-top: 26px; padding: 4px 4px 8px; }
+  .line {
+    display: grid; grid-template-columns: repeat(7, minmax(130px, 1fr));
+    column-gap: var(--gap); min-width: 1140px;
+  }
+  .box {
+    grid-row: 2; position: relative; text-align: left;
+    background: var(--panel); color: var(--ink);
+    border: 3px solid var(--line); border-radius: 14px; padding: 12px 14px 14px;
+    min-height: 150px; display: flex; flex-direction: column; gap: 4px;
+    transition: background-color 0.4s, border-color 0.4s;
+  }
+  .box:not(:last-child)::after {           /* the arrow to the next station */
+    content: "→"; position: absolute; top: 50%; right: calc(-1 * var(--gap) + 4px);
+    transform: translateY(-50%); font-size: 32px; font-weight: 700; color: #5f6877; pointer-events: none;
+  }
+  .box .name { font-size: 25px; font-weight: 700; }
+  .box .role { font-size: 18px; color: var(--muted); line-height: 1.25; }
+  .box .state { margin-top: auto; font-size: 19px; font-weight: 700; color: var(--muted); }
+  .box .attempt {
+    position: absolute; top: -14px; right: 10px; padding: 1px 10px; border-radius: 999px;
+    font-size: 18px; font-weight: 700; background: var(--ink); color: #fff; z-index: 2;
+  }
+  .box.running { border-color: var(--run); background: var(--run-bg); animation: pulse 1.6s ease-out infinite; }
+  .box.running .state { color: var(--run); }
+  .box.passed { border-color: var(--pass); background: var(--pass-bg); }
+  .box.passed .state { color: var(--pass); }
+  .box.failed { border-color: var(--fail); background: var(--fail-bg); }
+  .box.failed .state { color: var(--fail); }
+  .box.you { border-color: var(--you); background: var(--you-bg); }
+  .box.you .state { color: var(--you); }
+  .box.selected { outline: 4px solid var(--ink); outline-offset: 4px; }
+  .box:focus-visible { outline: 4px dashed var(--run); outline-offset: 4px; }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(29, 78, 216, 0.45); }
+    100% { box-shadow: 0 0 0 14px rgba(29, 78, 216, 0); }
+  }
+
+  /* loop-back arrows: a U under Code→Test, an upside-down U over Code←Review */
+  .loop { position: relative; z-index: 1; border: 3px solid var(--line); height: 34px; transition: border-color 0.4s; }
+  .loop.tests { grid-row: 3; grid-column: 4 / 6; border-top: none; border-radius: 0 0 14px 14px;
+                margin: 0 calc((100% - var(--gap)) / 4); }
+  .loop.review { grid-row: 1; grid-column: 4 / 7; border-bottom: none; border-radius: 14px 14px 0 0;
+                 margin: 30px calc((100% - 2 * var(--gap)) / 6) 0 calc((100% - 2 * var(--gap)) / 15); }
+  .loop::before {                          /* arrow head pointing into the Code box */
+    position: absolute; left: -12px; font-size: 20px; line-height: 1; color: var(--line);
+    transition: color 0.4s;
+  }
+  .loop.tests::before { content: "▲"; top: -6px; }
+  .loop.review::before { content: "▼"; bottom: -10px; }
+  .loop-label {
+    position: absolute; left: 50%; transform: translateX(-50%); white-space: nowrap;
+    font-size: 19px; color: var(--muted); padding: 0 10px;
+  }
+  .loop.tests .loop-label { top: calc(100% + 6px); }
+  .loop.review .loop-label { bottom: calc(100% + 6px); }
+  .count {
+    display: inline-block; min-width: 34px; margin-left: 6px; padding: 0 8px; border-radius: 999px;
+    text-align: center; font-weight: 800; background: #e3e6eb; color: var(--muted);
+  }
+  .loop.active { border-color: var(--loop); }
+  .loop.active::before { color: var(--loop); }
+  .loop.active .loop-label { color: var(--loop); font-weight: 600; }
+  .loop.active .count { background: var(--loop); color: #fff; }
+  .loop.flash { animation: flash 1.4s ease-out; }
+  @keyframes flash { 0%, 40% { background: rgba(194, 65, 12, 0.18); } 100% { background: transparent; } }
+  .line-spacer { grid-row: 4; height: 40px; }
+
+  /* ---------- details and decision feed */
+  .below { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 24px; margin-top: 10px; }
+  @media (max-width: 1100px) { .below { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 2px solid #dde1e7; border-radius: 14px; padding: 16px 20px; min-width: 0; }
+  .panel h2 { font-size: 24px; margin-bottom: 10px; }
+  .panel h3 { font-size: 19px; color: var(--muted); margin: 14px 0 6px; }
+  .panel h3:first-child { margin-top: 4px; }
+  .tabs { display: flex; gap: 6px; border-bottom: 2px solid #dde1e7; margin-bottom: 10px; flex-wrap: wrap; }
+  .tab {
+    padding: 8px 18px; font-size: 20px; font-weight: 600; background: none; color: var(--muted);
+    border: none; border-bottom: 4px solid transparent; margin-bottom: -2px;
+  }
+  .tab.on { color: var(--ink); border-bottom-color: var(--run); }
+  pre {
+    margin: 0; padding: 12px 14px; background: #f6f7f9; border: 1px solid #e3e6eb; border-radius: 8px;
+    font-size: 18px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere;
+    max-height: 56vh; overflow: auto;
+  }
+  .empty { color: var(--muted); font-size: 20px; padding: 18px 2px; }
+
+  .feed { list-style: none; margin: 0; padding: 0; max-height: 64vh; overflow-y: auto; }
+  .feed li { display: flex; gap: 14px; padding: 8px 4px 8px 12px; border-left: 5px solid transparent; font-size: 19px; }
+  .feed li + li { border-top: 1px solid #eef0f3; }
+  .feed time { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+  .feed li.bad { border-left-color: var(--fail); }
+  .feed li.good { border-left-color: var(--pass); }
+  .feed li.you { border-left-color: var(--you); }
+  .feed li.milestone { font-weight: 700; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .box.running, .loop.flash { animation: none; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Software Factory</h1>
+  <span id="replay" class="replay-badge" hidden>REPLAY</span>
+  <span id="pill" class="pill">Idle</span>
+  <span id="offline" class="offline" hidden>Lost contact with the factory, retrying…</span>
+  <span id="clock" class="clock"></span>
+</header>
+
+<form id="start" class="start" autocomplete="off">
+  <label for="request">What should the factory build?</label>
+  <input id="request" type="text" spellcheck="false">
+  <button id="go" class="primary" type="submit">Start</button>
+</form>
+<div id="hint" class="hint"></div>
+
+<section id="banner" class="banner" hidden>
+  <span class="status"></span><span class="why"></span><span class="where"></span>
+</section>
+
+<section id="checkpoint" class="checkpoint" hidden></section>
+
+<div class="line-wrap">
+  <div class="line" id="line">
+    <div class="loop review" id="loop-review">
+      <span class="loop-label">reviewer asked for rework → back to Code<span class="count">0</span></span>
+    </div>
+    <div class="loop tests" id="loop-tests">
+      <span class="loop-label">tests failed → back to Code<span class="count">0</span></span>
+    </div>
+    <div class="line-spacer"></div>
+  </div>
+</div>
+
+<div class="below">
+  <section class="panel">
+    <h2 id="details-title">Station details</h2>
+    <div class="tabs" id="tabs" role="tablist" hidden>
+      <button class="tab" data-tab="prompt" role="tab">Prompt</button>
+      <button class="tab" data-tab="reply" role="tab">AI reply</button>
+      <button class="tab" data-tab="files" role="tab">Files</button>
+      <button class="tab" data-tab="test" role="tab">Test output</button>
+    </div>
+    <div id="details"><p class="empty">Click a station to see what it asked the AI, what came back, and the files it made.</p></div>
+  </section>
+  <section class="panel">
+    <h2>Decisions</h2>
+    <ol class="feed" id="feed"></ol>
+    <p class="empty" id="feed-empty">Every decision the factory takes appears here.</p>
+  </section>
+</div>
+
+<script>
+"use strict";
+/* The page keeps one list of events and redraws everything from it (see derive()).
+   So a refresh, a second screen or a replay always shows the same picture. */
+
+const STATIONS = [
+  { id: "request", name: "Request", role: "what you asked for" },
+  { id: "spec",    name: "Spec",    role: "AI writes what to build" },
+  { id: "plan",    name: "Plan",    role: "AI plans the files" },
+  { id: "code",    name: "Code",    role: "AI writes code + tests" },
+  { id: "test",    name: "Test",    role: "pytest runs the tests" },
+  { id: "review",  name: "Review",  role: "AI reviews the work" },
+  { id: "package", name: "Package", role: "README + zip" },
+];
+const STATUS_TEXT = {
+  DELIVERED: "Tests pass and the reviewer approved. The app is packaged.",
+  DELIVERED_WITH_REVIEW_NOTES: "Tests pass. The reviewer still had notes; packaged anyway.",
+  FAILED_TESTS: "The tests still failed after the last attempt. Nothing was packaged.",
+  STOPPED_BY_USER: "You stopped the run at spec approval.",
+  BLOCKED: "The spec station could not continue, even with assumptions.",
+  CRASHED: "Something broke inside the factory. See the decisions and the terminal.",
+};
+const STATE_TEXT = { waiting: "waiting", running: "working…", passed: "✓ passed", failed: "✗ failed", you: "✋ needs you" };
+
+let events = [];        // every event of the current run, in order
+let runId;              // the server's run number; a change means a new run
+let server = {};        // last /api/state answer
+let selected = null;    // station shown in the details panel
+let tab = "prompt";
+let loadedKey = null;   // what the details panel currently shows
+let shownCheckpoint = null;
+let loopsShown = { tests: 0, review: 0 };
+let feedShown = -1;
+let startError = "";
+
+const $ = (id) => document.getElementById(id);
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  Object.assign(node, props);
+  for (const child of children) node.append(child);  // strings become text, never HTML
+  return node;
+}
+
+/* ------------------------------------------------------------ events → picture */
+
+function derive(evts) {
+  const s = {
+    started: false, request: "", replay: false, startT: null, lastT: null, finished: null,
+    stations: {}, testLoops: 0, reworks: 0, feed: [], waiting: null,
+    llmFile: {}, written: {}, lastTest: null,
+  };
+  for (const st of STATIONS) s.stations[st.id] = { state: "waiting", attempt: 0, note: "" };
+
+  for (const e of evts) {
+    s.lastT = e.t;
+    const box = s.stations[e.station];
+    switch (e.type) {
+      case "run_started":
+        Object.assign(s, { started: true, request: e.request, replay: !!e.replay, startT: e.t });
+        s.stations.request.state = "passed";
+        s.feed.push({ t: e.t, text: "run started", kind: "milestone" });
+        break;
+      case "station_started":
+        if (box) Object.assign(box, { state: "running", attempt: e.attempt || 1, note: "" });
+        break;
+      case "station_finished":
+        if (box) box.state = e.status === "passed" ? "passed" : "failed";
+        break;
+      case "llm_call":
+        s.llmFile[e.station] = e.file;
+        break;
+      case "files_written": {
+        // keep every file the station produced this run (a frozen test is written once, then kept)
+        const paths = (e.written || []).map((p) => (e.station === "code" ? "app/" + p : p));
+        s.written[e.station] = [...new Set([...(s.written[e.station] || []), ...paths])];
+        break;
+      }
+      case "tests_result":
+        s.lastTest = e;
+        s.stations.test.note = e.ok ? `${e.passed}/${e.passed + e.failed} passed` : `${e.failed} of ${e.passed + e.failed} failed`;
+        break;
+      case "decision": {
+        const text = e.text || "";
+        if (text.includes("back to coder")) s.testLoops += 1;
+        if (/requested changes.*rework/.test(text)) s.reworks += 1;
+        const bad = /fail|back to coder|crash|could not|broke|no files|requested changes|still/.test(text);
+        const good = /passed|approved/.test(text);
+        s.feed.push({ t: e.t, text, kind: bad ? "bad" : good ? "good" : "" });
+        break;
+      }
+      case "checkpoint_waiting":
+        s.waiting = e;
+        s.feed.push({ t: e.t, kind: "you",
+          text: e.kind === "approve_spec" ? "waiting for you to approve the spec" : "blocked, waiting for your answer" });
+        break;
+      case "checkpoint_answered":
+        s.waiting = null;
+        s.feed.push({ t: e.t, kind: "you", text: `you answered: ${e.decision}${e.feedback ? " — " + e.feedback : ""}` });
+        break;
+      case "run_finished":
+        s.finished = e.status;
+        s.waiting = null;
+        for (const st of Object.values(s.stations)) if (st.state === "running") st.state = "failed";
+        s.feed.push({ t: e.t, text: "finished: " + e.status, kind: "milestone" });
+        break;
+    }
+  }
+  if (s.waiting) s.stations.spec.state = "you";
+  return s;
+}
+
+/* ------------------------------------------------------------ drawing */
+
+function buildLine() {
+  const line = $("line");
+  STATIONS.forEach((st, n) => {
+    const box = el("button", { className: "box", type: "button", id: "box-" + st.id },
+      el("span", { className: "name", textContent: st.name }),
+      el("span", { className: "role", textContent: st.role }),
+      el("span", { className: "state" }),
+      el("span", { className: "attempt", hidden: true }));
+    box.style.gridColumn = String(n + 1);
+    box.addEventListener("click", () => { selected = st.id; render(); });
+    line.append(box);
+  });
+}
+
+function render() {
+  const s = derive(events);
+  const running = server.running || (s.started && !s.finished);
+
+  // header
+  $("replay").hidden = !(s.replay || server.replay);
+  const pill = $("pill");
+  pill.textContent = s.finished ? "Finished" : running ? "Running" : "Idle";
+  pill.className = "pill" + (s.finished ? " finished" : running ? " running" : "");
+  if (s.startT) {
+    const end = s.finished ? s.lastT : Math.max(s.lastT, Date.now() / 1000);
+    const secs = Math.max(0, Math.round(end - s.startT));
+    $("clock").textContent = `run time ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+  } else {
+    $("clock").textContent = "";
+  }
+
+  // start box
+  $("go").disabled = running;
+  $("go").textContent = server.replay ? "Start replay" : "Start";
+  $("request").disabled = running;
+  const hint = $("hint");
+  if (startError) {
+    hint.replaceChildren(el("span", { className: "error", textContent: startError }));
+  } else if (server.replay) {
+    hint.textContent = "This is a replay of a recorded run: no AI calls, nothing waits for you.";
+  } else if (server.approve_spec) {
+    hint.textContent = "Spec approval is on: the factory will pause and show you the spec before building.";
+  } else {
+    hint.textContent = "The factory runs on its own. It only stops to ask you if it is truly blocked.";
+  }
+
+  // stations
+  for (const st of STATIONS) {
+    const info = s.stations[st.id];
+    const box = $("box-" + st.id);
+    box.className = "box " + info.state + (selected === st.id ? " selected" : "");
+    let text = STATE_TEXT[info.state];
+    if (st.id === "test" && info.note && info.state !== "running") text = (info.state === "passed" ? "✓ " : "✗ ") + info.note;
+    box.querySelector(".state").textContent = text;
+    const badge = box.querySelector(".attempt");
+    badge.hidden = info.attempt < 2;
+    badge.textContent = st.id === "review" ? `round ${info.attempt}` : `attempt ${info.attempt}`;
+  }
+  drawLoop("tests", s.testLoops);
+  drawLoop("review", s.reworks);
+
+  drawBanner(s);
+  drawCheckpoint(s);
+  drawFeed(s);
+  drawDetails(s);
+}
+
+function drawLoop(name, count) {
+  const loop = $("loop-" + name);
+  loop.querySelector(".count").textContent = count;
+  loop.classList.toggle("active", count > 0);
+  if (count > loopsShown[name]) {          // sent back again: flash once
+    loop.classList.remove("flash");
+    void loop.offsetWidth;
+    loop.classList.add("flash");
+  }
+  loopsShown[name] = count;
+}
+
+function drawBanner(s) {
+  const banner = $("banner");
+  banner.hidden = !s.finished;
+  if (!s.finished) return;
+  banner.className = "banner " + s.finished;
+  banner.querySelector(".status").textContent = s.finished.replaceAll("_", " ");
+  banner.querySelector(".why").textContent = STATUS_TEXT[s.finished] || "";
+  const pkg = s.written.package || [];
+  banner.querySelector(".where").textContent =
+    pkg.length ? "Output: " + pkg.join("  ·  ") + "   (click Package to read the README)" : "";
+}
+
+function drawFeed(s) {
+  if (s.feed.length === feedShown) return;
+  const feed = $("feed");
+  const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 40;
+  feed.replaceChildren(...s.feed.map((item) =>
+    el("li", { className: item.kind }, el("time", { textContent: clockTime(item.t) }), el("span", { textContent: item.text }))));
+  $("feed-empty").hidden = s.feed.length > 0;
+  if (atBottom || feedShown < 0) feed.scrollTop = feed.scrollHeight;
+  feedShown = s.feed.length;
+}
+
+function clockTime(t) {
+  return new Date(t * 1000).toLocaleTimeString("en-GB", { hour12: false });  // HH:MM:SS
+}
+
+/* ------------------------------------------------------------ checkpoint (only when a person is needed) */
+
+function drawCheckpoint(s) {
+  const panel = $("checkpoint");
+  const waiting = s.waiting;
+  if (!waiting) { panel.hidden = true; shownCheckpoint = null; return; }
+  if (shownCheckpoint === waiting.i) return;   // keep what the person is typing
+  shownCheckpoint = waiting.i;
+  panel.hidden = false;
+
+  const status = el("span", { className: "hint" });
+  const answerBox = el("textarea", { placeholder: "Type your answer…" });
+  const send = (decision, feedback) => {
+    panel.querySelectorAll("button, textarea").forEach((b) => (b.disabled = true));
+    status.textContent = "Sent. Waiting for the factory to continue…";
+    postJSON("/api/checkpoint", { decision, feedback }).catch(() => {
+      status.textContent = "Could not reach the factory. Try again.";
+      panel.querySelectorAll("button, textarea").forEach((b) => (b.disabled = false));
+    });
+  };
+
+  if (waiting.kind === "question") {
+    const sendBtn = el("button", { className: "btn send", type: "button", textContent: "Send answer" });
+    sendBtn.onclick = () => answerBox.value.trim() && send("answered", answerBox.value.trim());
+    panel.replaceChildren(
+      el("h2", { textContent: "✋ Factory is blocked" }),
+      el("p", { textContent: "The spec station cannot continue without one answer from you:" }),
+      el("p", { className: "question", textContent: waiting.question }),
+      answerBox,
+      el("div", { className: "actions" }, sendBtn, status));
+    answerBox.focus();
+    return;
+  }
+
+  // approve_spec
+  const specText = el("pre", { textContent: "loading the spec…" });
+  getJSON("/api/file?path=" + encodeURIComponent(waiting.file || "02-spec.md"))
+    .then((f) => (specText.textContent = f.content))
+    .catch(() => (specText.textContent = "(could not load the spec)"));
+  const approve = el("button", { className: "btn go", type: "button", textContent: "✓ Approve" });
+  const change = el("button", { className: "btn change", type: "button", textContent: "Request changes" });
+  const stop = el("button", { className: "btn stop", type: "button", textContent: "Stop" });
+  const sendChanges = el("button", { className: "btn send", type: "button", textContent: "Send changes" });
+  const changeRow = el("div", { hidden: true }, answerBox, el("div", { className: "actions" }, sendChanges));
+  answerBox.placeholder = "What should change in the spec?";
+  approve.onclick = () => send("approve", "");
+  stop.onclick = () => send("stop", "");
+  change.onclick = () => { changeRow.hidden = false; answerBox.focus(); };
+  sendChanges.onclick = () => answerBox.value.trim() && send("edit", answerBox.value.trim());
+  panel.replaceChildren(
+    el("h2", { textContent: "✋ Please approve the spec" }),
+    el("p", { textContent: "The factory will build exactly this. Approve it, ask for changes, or stop." }),
+    specText,
+    el("div", { className: "actions" }, approve, change, stop, status),
+    changeRow);
+}
+
+/* ------------------------------------------------------------ details panel */
+
+// Which saved files belong to each station. Code paths are relative to app/.
+function stationFiles(s, id) {
+  const info = s.stations[id];
+  if (id === "request") return s.started ? ["01-request.md"] : [];
+  if (info.state === "waiting") return [];
+  if (id === "spec") return ["02-spec.md"];
+  if (id === "plan") return ["03-plan.md"];
+  if (id === "test") return s.lastTest ? [s.lastTest.file] : [];
+  if (id === "review") return info.state === "running" ? [] : [`06-review-${info.attempt}.md`];
+  return s.written[id] || [];
+}
+
+function drawDetails(s) {
+  const station = STATIONS.find((st) => st.id === selected);
+  $("tabs").hidden = !station;
+  if (!station) return;
+  $("details-title").textContent = `Station details: ${station.name}`;
+  for (const b of document.querySelectorAll(".tab")) b.classList.toggle("on", b.dataset.tab === tab);
+
+  const source = {
+    selected, tab, state: s.stations[selected].state, attempt: s.stations[selected].attempt,
+    llm: s.llmFile[selected] || null, files: stationFiles(s, selected), test: s.lastTest ? s.lastTest.file : null,
+  };
+  const key = JSON.stringify(source);
+  if (key === loadedKey) return;   // nothing new: leave scroll position alone
+  loadedKey = key;
+  loadDetails(source, station).then((nodes) => {
+    if (loadedKey === key) $("details").replaceChildren(...nodes);
+  });
+}
+
+async function loadDetails(src, station) {
+  const empty = (text) => [el("p", { className: "empty", textContent: text })];
+  if (src.tab === "prompt" || src.tab === "reply") {
+    if (!src.llm) {
+      return empty(station.id === "request" || station.id === "test"
+        ? `The ${station.name} station does not ask the AI anything.`
+        : "This station has not asked the AI yet.");
+    }
+    const parts = splitLlmFile(await readFile(src.llm));
+    if (src.tab === "reply") return [el("h3", { textContent: src.llm }), el("pre", { textContent: parts.reply })];
+    return [el("h3", { textContent: "System instructions" }), el("pre", { textContent: parts.system }),
+            el("h3", { textContent: "Prompt" }), el("pre", { textContent: parts.prompt })];
+  }
+  if (src.tab === "files") {
+    if (!src.files.length) return empty("No files from this station yet.");
+    const nodes = [];
+    for (const path of src.files) {
+      nodes.push(el("h3", { className: "mono", textContent: path }), el("pre", { textContent: await readFile(path) }));
+    }
+    return nodes;
+  }
+  if (!src.test) return empty("No tests have run yet.");
+  return [el("h3", { className: "mono", textContent: src.test }), el("pre", { textContent: await readFile(src.test) })];
+}
+
+// llm-calls files look like: ## System … ## Prompt … ## Reply …
+function splitLlmFile(text) {
+  const p = text.indexOf("\n## Prompt\n");
+  const r = p < 0 ? -1 : text.indexOf("\n## Reply\n", p);
+  if (p < 0 || r < 0) return { system: text, prompt: "", reply: text };
+  return {
+    system: text.slice(0, p).replace(/^## System\n/, "").trim(),
+    prompt: text.slice(p + 11, r).trim(),
+    reply: text.slice(r + 10).trim(),
+  };
+}
+
+async function readFile(path) {
+  try { return (await getJSON("/api/file?path=" + encodeURIComponent(path))).content; }
+  catch { return "(not written yet)"; }
+}
+
+/* ------------------------------------------------------------ talking to the server */
+
+async function getJSON(url) {
+  const response = await fetch(url, { cache: "no-store" });
+  if (!response.ok) throw new Error(response.status);
+  return response.json();
+}
+
+async function postJSON(url, body) {
+  const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "error " + response.status);
+  return data;
+}
+
+let polling = false;
+async function poll() {
+  if (polling) return;
+  polling = true;
+  try {
+    const since = events.length;
+    const [state, data] = await Promise.all([getJSON("/api/state"), getJSON(`/api/events?since=${since}`)]);
+    server = state;
+    if (data.run !== runId) {                 // a new run replaced the old one: start over
+      runId = data.run;
+      events = []; loadedKey = null; shownCheckpoint = null; feedShown = -1;
+      if (since > 0) { polling = false; return await poll(); }
+    }
+    for (const e of data.events) if (e.i === events.length) events.push(e);
+    $("offline").hidden = true;
+    render();
+  } catch {
+    $("offline").hidden = false;
+  } finally {
+    polling = false;
+  }
+}
+
+$("start").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  startError = "";
+  try {
+    await postJSON("/api/start", { request: $("request").value });
+  } catch (error) {
+    startError = error.message;
+  }
+  poll();
+});
+
+for (const b of document.querySelectorAll(".tab")) {
+  b.addEventListener("click", () => { tab = b.dataset.tab; render(); });
+}
+
+buildLine();
+getJSON("/api/state").then((state) => {
+  server = state;
+  if (!$("request").value) $("request").value = state.default_request;
+}).catch(() => {}).finally(poll);
+setInterval(poll, 1000);
+</script>
+</body>
+</html>
