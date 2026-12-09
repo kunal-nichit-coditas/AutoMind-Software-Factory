@@ -7,13 +7,15 @@ from runctx import Run
 SYSTEM = """You are a code reviewer. Check the program and its tests against the spec.
 
 - Go through each acceptance criterion and say whether the code and the tests satisfy it.
-- If changes are needed, list each one concretely (file, what is wrong, what to do).
-- Request changes only for real defects against the spec. Do not request changes for style or taste.
-- End with exactly one line, either:
-VERDICT: APPROVE
-VERDICT: CHANGES_REQUESTED"""
+- A defect is: an acceptance criterion not met, a failing test, an acceptance criterion with no test, or a crash / wrong output.
+- Failing tests are always a defect. Passing tests alone do not prove the criteria are met: check the code too.
+- If there are defects, list each required change concretely (file, what is wrong, what to do).
+- Approve when there are no real defects. Never request changes for style or taste.
+- Put optional suggestions under "Notes (non-blocking)". If only notes remain, still approve.
+- The last line of your reply must be exactly `VERDICT: APPROVE` or `VERDICT: CHANGES_REQUESTED` - no bold, backticks, quotes or trailing text."""
 
-VERDICT_LINE = re.compile(r"^VERDICT:\s*(APPROVE|CHANGES_REQUESTED)\s*$", flags=re.I | re.M)
+# One line only: [ \t] (not \s) so a match can never span lines. Tolerates **bold**, `backticks`, a trailing dot.
+VERDICT_LINE = re.compile(r"^[ \t*`]*VERDICT:[ \t*`]*(APPROVE|CHANGES_REQUESTED)[ \t*`.]*$", flags=re.I | re.M)
 
 
 def review(run: Run, spec: str, test_output: str, round_no: int) -> tuple[str, str]:
