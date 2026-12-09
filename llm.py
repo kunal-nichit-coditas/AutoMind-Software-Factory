@@ -22,7 +22,10 @@ class RateLimited(Exception):
 
 def make_gemini_ask() -> Ask:
     """Build an `Ask` backed by Gemini's OpenAI-compatible endpoint."""
-    key = config.get_api_key()
+    try:
+        key = config.get_api_key()
+    except config.EnvFileError as error:
+        raise MissingKeyError(str(error)) from None
     if key is None:
         raise MissingKeyError(
             "No Gemini key found. Put Gemini_API_Key=<your key> in .env "

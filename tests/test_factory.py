@@ -147,3 +147,18 @@ def test_factory_log_has_times_and_station_durations(tmp_path):
     assert lines and all(re.match(r"\d\d:\d\d:\d\d ", line) for line in lines)
     finished = [line for line in lines if "SPEC passed" in line]
     assert len(finished) == 1 and re.search(r"\(took \d+(\.\d)?s\)$", finished[0])
+
+
+def test_no_tests_ran_is_named_plainly(tmp_path):
+    no_tests = "=== FILE: main.py ===\nx = 1\n"
+    _, _, ev = run_with(tmp_path, {**BASE, "code": [no_tests, GOOD], "review": ["VERDICT: APPROVE"]})
+    texts = [e["text"] for e in ev if e["type"] == "decision"]
+    assert "no tests ran → back to coder, attempt 2 of 3" in texts
+    assert not any("0/0" in t for t in texts)
+
+
+def test_speed_must_be_positive(capsys):
+    import pytest
+    with pytest.raises(SystemExit):
+        factory.main(["--replay", "demo-runs/expense-splitter", "--speed", "0"])
+    assert "--speed" in capsys.readouterr().err

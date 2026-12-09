@@ -80,3 +80,8 @@ def test_rate_limit_gives_up_after_max_retries(tmp_path, monkeypatch):
     with pytest.raises(llm.RateLimited):
         run.call_llm("spec", "SYS", "PROMPT")
     assert len([e for e in run.log.since(0) if e["type"] == "decision"]) == llm.MAX_RETRIES
+
+
+def test_request_without_letters_gets_fallback_slug(tmp_path):
+    run = runctx.Run.create("!!!", FakeLLM({}), tmp_path, echo=False)
+    assert run.slug == "run" and run.run_dir.name.endswith("-run")

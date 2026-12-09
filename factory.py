@@ -64,8 +64,8 @@ def build_until_green(run: Run, spec: str, plan: str, feedback: str | None) -> T
             run.log.emit("decision", text=f"tests still failing after {max_attempts} attempts")
             return None
         if result:
-            total = result.passed + result.failed
-            run.log.emit("decision", text=f"tests failed {result.failed}/{total} → back to coder, attempt {n + 1} of {max_attempts}")
+            summary = events.tests_summary(result.ok, result.passed, result.failed, result.timed_out)
+            run.log.emit("decision", text=f"{summary} → back to coder, attempt {n + 1} of {max_attempts}")
             feedback = "Tests failed:\n" + result.output
         else:
             run.log.emit("decision", text=f"coder wrote no files → back to coder, attempt {n + 1} of {max_attempts}")
@@ -193,6 +193,14 @@ def _write_factory_log(run: Run, status: str) -> None:
 
 # ---------------------------------------------------------------- command line
 
+def positive_float(text: str) -> float:
+    """argparse type for --speed: a number above zero."""
+    value = float(text)
+    if not value > 0:  # also refuses "nan"
+        raise argparse.ArgumentTypeError(f"must be more than 0, got {text}")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     if getattr(sys.stdout, "reconfigure", None):
         sys.stdout.reconfigure(errors="replace")
@@ -201,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ui", action="store_true", help="run with the browser dashboard")
     parser.add_argument("--auto", action="store_true", help="never ask the human; assume instead")
     parser.add_argument("--replay", metavar="RUN_DIR", help="replay a finished run in the dashboard")
-    parser.add_argument("--speed", type=float, default=1.0, help="replay speed")
+    parser.add_argument("--speed", type=positive_float, default=1.0, help="replay speed (more than 0)")
     parser.add_argument("--approve-spec", action="store_true", help="pause for approval of the spec")
     parser.add_argument("--fake", action="store_true", help="scripted model, no key needed")
     args = parser.parse_args(argv)
@@ -304,6 +312,7 @@ def serve_dashboard(args: argparse.Namespace, start_run=None, autostart: str | N
 
 def _fake_ask() -> Ask:
     """A scripted model for rehearsals; slowed down so a person can follow along."""
+    # The demo-rehearsal fake lives with the test doubles; --fake reuses it so no key is needed.
     from tests.fakes import DEMO_REPLIES, FakeLLM
     fake = FakeLLM(DEMO_REPLIES)
 

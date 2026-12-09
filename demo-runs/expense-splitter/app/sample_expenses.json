@@ -1,0 +1,12 @@
+[
+  {
+    "payer": "Alice",
+    "amount": 90.00,
+    "participants": ["Alice", "Bob", "Charlie"]
+  },
+  {
+    "payer": "Bob",
+    "amount": 30.00,
+    "participants": ["Bob", "Charlie"]
+  }
+]

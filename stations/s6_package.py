@@ -24,10 +24,9 @@ def package(run: Run, spec: str) -> Path:
     readme = run.app_dir / "README.md"
     readme.write_text(_strip_fence(reply), encoding="utf-8", newline="\n")
 
-    slug = run.run_dir.name.split("-", 2)[2]  # folder is <YYYYMMDD>-<HHMMSS>-<slug>
     dist = run.run_dir / "dist"
     dist.mkdir(exist_ok=True)
-    zip_path = dist / f"{slug}.zip"
+    zip_path = dist / f"{run.slug}.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for path in sorted(run.app_dir.rglob("*")):
             if path.is_file() and not (set(path.relative_to(run.app_dir).parts) & files.CACHE_DIRS):

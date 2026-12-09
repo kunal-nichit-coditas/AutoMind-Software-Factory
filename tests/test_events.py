@@ -57,3 +57,10 @@ def test_terminal_print_survives_unicode(monkeypatch):
     events.print_event({"type": "decision", "text": "owes ₹ 🎉"})
     sys.stdout.flush()
     assert b"owes" in raw.getvalue()
+
+
+def test_format_tests_result_without_counts():
+    timed_out = {"type": "tests_result", "ok": False, "passed": 0, "failed": 0, "timed_out": True}
+    none_ran = {"type": "tests_result", "ok": False, "passed": 0, "failed": 0}
+    assert events.format_event(timed_out) == "  ⚖ tests timed out"
+    assert events.format_event(none_ran) == "  ⚖ no tests ran"

@@ -62,10 +62,8 @@ def format_event(event: dict) -> str:
             line += f", refused {len(refused)} unsafe path(s)"
         return line
     if kind == "tests_result":
-        passed, failed = event.get("passed", 0), event.get("failed", 0)
-        if event.get("ok"):
-            return f"  ⚖ tests passed {passed}/{passed + failed}"
-        return f"  ⚖ tests failed {failed}/{passed + failed}"
+        return "  ⚖ " + tests_summary(event.get("ok", False), event.get("passed", 0), event.get("failed", 0),
+                                     event.get("timed_out", False))
     if kind == "decision":
         return f"  ⚖ {event.get('text', '')}"
     if kind == "checkpoint_waiting":
@@ -82,6 +80,17 @@ def format_event(event: dict) -> str:
     if kind == "run_finished":
         return f"■ RUN FINISHED: {event.get('status', '')}"
     return f"· {kind}"
+
+
+def tests_summary(ok: bool, passed: int, failed: int, timed_out: bool = False) -> str:
+    """Short words for a test run: 'tests passed 3/3', 'tests failed 1/3', 'tests timed out', 'no tests ran'."""
+    if timed_out:
+        return "tests timed out"
+    if passed + failed == 0:
+        return "no tests ran"
+    if ok:
+        return f"tests passed {passed}/{passed + failed}"
+    return f"tests failed {failed}/{passed + failed}"
 
 
 def print_event(event: dict) -> None:

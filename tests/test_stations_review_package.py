@@ -52,3 +52,8 @@ def test_package_strips_fence_and_filters_zip(tmp_path):
     assert (run.app_dir / "README.md").read_text(encoding="utf-8") == "# App\nRun: python main.py\n"
     written = [e for e in run.log.since(0) if e["type"] == "files_written"][-1]
     assert written["written"] == ["app/README.md", "dist/my-app.zip"]
+
+
+def test_package_zip_uses_fallback_slug(tmp_path):
+    run = Run.create("!!!", FakeLLM({"package": ["# App"]}), tmp_path, echo=False)
+    assert s6_package.package(run, "spec").name == "run.zip"

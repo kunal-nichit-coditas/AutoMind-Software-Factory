@@ -10,8 +10,9 @@ from llm import MAX_RETRIES, RETRY_WAIT_SECONDS, Ask, RateLimited
 class Run:
     """Everything a station needs: where to write, how to log, how to ask the model."""
 
-    def __init__(self, run_dir: Path, log: EventLog, ask: Ask):
+    def __init__(self, run_dir: Path, log: EventLog, ask: Ask, slug: str = "run"):
         self.run_dir = run_dir
+        self.slug = slug  # short name from the request, used for the folder and the zip
         self.app_dir = run_dir / "app"
         self.log = log
         self.ask = ask
@@ -20,11 +21,11 @@ class Run:
 
     @classmethod
     def create(cls, request: str, ask: Ask, runs_dir: Path, echo: bool = True) -> "Run":
-        slug = re.sub(r"[^a-z0-9]+", "-", request.lower())[:40].strip("-")
+        slug = re.sub(r"[^a-z0-9]+", "-", request.lower())[:40].strip("-") or "run"  # "!!!" has no letters
         run_dir = Path(runs_dir) / f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}"
         (run_dir / "app").mkdir(parents=True)
         (run_dir / "llm-calls").mkdir()
-        run = cls(run_dir, EventLog(run_dir / "events.jsonl", echo=echo), ask)
+        run = cls(run_dir, EventLog(run_dir / "events.jsonl", echo=echo), ask, slug)
         run.save("01-request.md", request + "\n")
         run.log.emit("run_started", request=request)
         return run

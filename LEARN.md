@@ -49,7 +49,7 @@ that station asks the AI.
      decision taken.
    - `llm-calls/`: the exact prompt sent and reply received for each AI call. This is the most
      instructive folder.
-4. Run the result: `cd runs/<id>/app && python main.py`.
+4. Run the result: `cd runs/<id>/app && python main.py` (some apps need arguments; see `app/README.md`).
 
 ## The ideas worth teaching
 
@@ -76,7 +76,7 @@ approve / edit / stop step, which is useful to demo human-in-the-loop.
 dashboard and replay all just read that stream. That is why `--replay` can re-show a run with no
 AI calls.
 
-**Security choices.** Tests run in a separate isolated pytest process with a timeout. Generated
+**Security choices.** Tests run in a separate pytest process with a timeout, without the API key. Generated
 file paths are checked so the AI cannot write outside the run folder. The dashboard binds to
 localhost, serves only files from the current run folder, and accepts only same-origin JSON
 posts. Still, generated code runs on your machine: read it first.
@@ -90,7 +90,9 @@ posts. Still, generated code runs on your machine: read it first.
    Point out that nobody was asked.
 5. (3 min) Narrate the stations lighting up. Explain the loop if tests fail and watch the
    attempt counter and loop-back arrow. Click **Code** and show the prompt the AI received.
-6. (1 min) At the banner, open the app README, then `cd runs/<id>/app && python main.py`.
+6. (1 min) At the banner, open the app README, then run the app as it says (`cd runs/<id>/app`,
+   then `python main.py` plus any arguments it needs). The recorded expense splitter reads a JSON
+   file: `cd demo-runs/expense-splitter/app && python main.py sample_expenses.json`.
 7. (1 min) Questions. Mention what to extend.
 
 Fallback if the network or rate limit fails: `python factory.py --replay demo-runs/expense-splitter --ui`

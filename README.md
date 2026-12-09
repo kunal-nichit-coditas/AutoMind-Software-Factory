@@ -38,6 +38,8 @@ python factory.py --replay demo-runs/expense-splitter --ui   # replay a recorded
 ```
 
 `--replay` also works without `--ui` (plays in the terminal) and accepts `--speed 2` to go faster.
+`--ui` combines with `--auto` and `--approve-spec` (e.g. `python factory.py --ui --approve-spec`):
+the dashboard then never asks, or shows approve / edit / stop buttons for the spec.
 
 By default the factory works on its own: it records its assumptions in the spec and asks a human
 only when the request is too unclear to assume anything (a `BLOCKER` question).

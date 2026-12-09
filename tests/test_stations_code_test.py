@@ -103,3 +103,20 @@ def test_fix_mode_still_refuses_pytest_config_without_tests(tmp_path):
     run = Run.create("x", FakeLLM({"code": [reply]}), tmp_path, echo=False)
     written = s3_code.write_code(run, "s", "p", attempt=2, feedback="no files")
     assert "conftest.py" not in written and not (run.app_dir / "conftest.py").exists()
+
+
+def test_timeout_is_marked_in_the_event(tmp_path):
+    run = Run.create("x", FakeLLM({"code": [HANG]}), tmp_path, echo=False)
+    s3_code.write_code(run, "s", "p", attempt=1)
+    s4_test.run_tests(run, attempt=1, timeout=3)
+    result = [e for e in run.log.since(0) if e["type"] == "tests_result"][-1]
+    assert result["timed_out"] is True
+
+
+def test_api_key_is_not_passed_to_generated_tests(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "SECRET-KEY-123")
+    run = Run.create("x", FakeLLM({}), tmp_path, echo=False)
+    (run.app_dir / "test_env.py").write_text(
+        "import os\ndef test_no_key():\n"
+        "    assert not [k for k in os.environ if k.lower() == 'gemini_api_key']\n", encoding="utf-8")
+    assert s4_test.run_tests(run, attempt=1).ok is True

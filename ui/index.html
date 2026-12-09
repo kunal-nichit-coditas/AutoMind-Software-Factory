@@ -343,7 +343,9 @@ function derive(evts) {
       }
       case "tests_result":
         s.lastTest = e;
-        s.stations.test.note = e.ok ? `${e.passed}/${e.passed + e.failed} passed` : `${e.failed} of ${e.passed + e.failed} failed`;
+        s.stations.test.note = e.timed_out ? "timed out"
+          : e.passed + e.failed === 0 ? "no tests ran"
+          : e.ok ? `${e.passed}/${e.passed + e.failed} passed` : `${e.failed} of ${e.passed + e.failed} failed`;
         break;
       case "decision": {
         const text = e.text || "";

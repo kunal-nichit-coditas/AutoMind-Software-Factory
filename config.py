@@ -18,12 +18,23 @@ RUNS_DIR = ROOT / "runs"
 DEMO_RUNS_DIR = ROOT / "demo-runs"
 
 
+class EnvFileError(Exception):
+    """The .env file exists but cannot be read as text."""
+
+
 def read_env_file(path: Path) -> dict[str, str]:
     """Parse KEY=VALUE lines. Skips blanks and # comments, strips quotes. Missing file gives {}."""
     values: dict[str, str] = {}
     if not path.exists():
         return values
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    try:
+        text = path.read_text(encoding="utf-8-sig")  # -sig: also accept a UTF-8 file with a BOM
+    except UnicodeDecodeError:
+        raise EnvFileError(
+            f"{path.name} is not UTF-8 (PowerShell 5.1 `>` writes UTF-16). Save it as UTF-8, "
+            "e.g. in Notepad: Save as > Encoding: UTF-8."
+        ) from None
+    for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
