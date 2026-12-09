@@ -14,3 +14,9 @@ class FakeLLM:
         if not queue:
             raise AssertionError(f"FakeLLM has no reply left for station '{station}'")
         return queue.pop(0)
+
+
+# Scripted coder replies shared by the station and pipeline tests.
+GOOD = "=== FILE: main.py ===\ndef add(a, b):\n    return a + b\n=== FILE: test_main.py ===\nfrom main import add\ndef test_add():\n    assert add(2, 3) == 5\n"
+BAD = GOOD.replace("return a + b", "return a - b")
+HANG = "=== FILE: main.py ===\nx = 1\n=== FILE: test_main.py ===\ndef test_hang():\n    while True: pass\n"
