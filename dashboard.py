@@ -27,6 +27,7 @@ from runctx import Run
 
 DEFAULT_REQUEST = "an expense splitter: enter who paid what, it prints who owes whom"
 INDEX_HTML = Path(__file__).resolve().parent / "ui" / "index.html"
+ANSWERS = {"approve_spec": ("approve", "edit", "stop"), "question": ("answered",)}
 
 
 class Dashboard:
@@ -41,6 +42,7 @@ class Dashboard:
         self.replay = False
         self.run_number = 0  # lets the page notice that a new run replaced the old one
         self._answers: queue.Queue[tuple[str, str]] = queue.Queue()
+        self._waiting_for: str | None = None  # "approve_spec" or "question" while the run waits
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------ called by the run thread
@@ -52,12 +54,17 @@ class Dashboard:
 
     def checkpoint(self, spec: str) -> tuple[str, str]:
         """Spec approval: wait for the page to answer approve / edit / stop."""
-        return self._answers.get()
+        return self._wait_for_answer("approve_spec")
 
     def ask_human(self, question: str) -> str:
         """Blocker question: wait for the page to send an answer."""
-        decision, feedback = self._answers.get()
+        decision, feedback = self._wait_for_answer("question")
         return feedback
+
+    def _wait_for_answer(self, kind: str) -> tuple[str, str]:
+        with self._lock:
+            self._waiting_for = kind
+        return self._answers.get()  # answer() clears _waiting_for when it accepts
 
     # ------------------------------------------------------------ called by the web server
 
@@ -68,9 +75,7 @@ class Dashboard:
                 return False
             self.running = True
             self.run_number += 1
-            self.log = None  # the old run's events disappear until the new run attaches
-        while not self._answers.empty():  # forget answers nobody was waiting for
-            self._answers.get_nowait()
+            self.log, self.run_dir = None, None  # the old run disappears until the new one attaches
         threading.Thread(target=self._run, args=(request,), daemon=True).start()
         return True
 
@@ -80,10 +85,21 @@ class Dashboard:
         except Exception as error:  # the run already logged it; keep the dashboard serving
             print(f"run stopped with an error: {type(error).__name__}: {error}", file=sys.stderr)
         finally:
-            self.running = False
+            with self._lock:
+                self.running = False
+                self._waiting_for = None
 
-    def answer(self, decision: str, feedback: str) -> None:
-        self._answers.put((decision, feedback))
+    def answer(self, decision: str, feedback: str) -> tuple[int, dict]:
+        """Hand the person's answer to the waiting run: (HTTP status, body)."""
+        with self._lock:
+            kind = self._waiting_for
+            if kind is None:
+                return 409, {"error": "nothing is waiting for an answer"}
+            if decision not in ANSWERS[kind]:
+                return 400, {"error": f"decision must be one of {', '.join(ANSWERS[kind])}"}
+            self._waiting_for = None  # exactly one answer per question, even with two tabs open
+            self._answers.put((decision, feedback))
+        return 200, {"ok": True}
 
     def events_since(self, n: int) -> dict:
         with self._lock:
@@ -135,7 +151,24 @@ class _Handler(BaseHTTPRequestHandler):
 
     server: _Server
 
+    def _local_origins(self) -> set[str]:
+        port = self.server.server_address[1]
+        return {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    def _from_this_page(self, post: bool) -> bool:
+        """Refuse requests that other websites could make through the person's browser.
+
+        A wrong Host header means DNS rebinding; a foreign Origin means another site's page.
+        """
+        if self.headers.get("Host", "") not in self._local_origins():
+            return False
+        origin = self.headers.get("Origin")
+        return not (post and origin is not None
+                    and origin not in {"http://" + o for o in self._local_origins()})
+
     def do_GET(self) -> None:
+        if not self._from_this_page(post=False):
+            return self._json(403, {"error": "only this machine's dashboard page may call the factory"})
         url = urlparse(self.path)
         query = parse_qs(url.query)
         dash = self.server.dashboard
@@ -153,6 +186,11 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         dash = self.server.dashboard
+        if not self._from_this_page(post=True):
+            return self._json(403, {"error": "only this machine's dashboard page may call the factory"})
+        # Plain forms and text/plain posts from other sites skip the browser's CORS check; JSON does not.
+        if self.headers.get_content_type() != "application/json":
+            return self._json(415, {"error": "send JSON (Content-Type: application/json)"})
         try:
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(length) or b"{}")
@@ -169,8 +207,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._json(409, {"error": "a run is already in progress"})
             return self._json(202, {"started": True})
         if self.path == "/api/checkpoint":
-            dash.answer(str(body.get("decision", "")), str(body.get("feedback", "")))
-            return self._json(200, {"ok": True})
+            return self._json(*dash.answer(str(body.get("decision", "")), str(body.get("feedback", ""))))
         return self._json(404, {"error": "not found"})
 
     def _json(self, status: int, body: dict) -> None:

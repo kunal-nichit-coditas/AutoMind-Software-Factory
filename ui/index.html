@@ -71,7 +71,9 @@
   }
   .banner .status { font-size: 34px; font-weight: 800; letter-spacing: 0.5px; }
   .banner .why { font-size: 22px; }
-  .banner .where { flex-basis: 100%; font-size: 18px; opacity: 0.92; }
+  .banner .where { flex-basis: 100%; font-size: 18px; opacity: 0.92; display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }
+  .banner .readme { padding: 6px 18px; font-size: 19px; font-weight: 700; border-radius: 8px;
+                    border: 2px solid #fff; background: rgba(255, 255, 255, 0.15); color: #fff; }
   .banner.DELIVERED { background: #15803d; }
   .banner.DELIVERED_WITH_REVIEW_NOTES { background: #0f766e; }
   .banner.FAILED_TESTS { background: #b91c1c; }
@@ -99,7 +101,7 @@
   .btn.send { background: var(--you); color: #fff; }
 
   /* ---------- the production line */
-  .line-wrap { overflow-x: auto; margin-top: 26px; padding: 4px 4px 8px; }
+  .line-wrap { overflow-x: auto; margin-top: 26px; padding: 4px 10px 10px; }  /* room for the selected outline */
   .line {
     display: grid; grid-template-columns: repeat(7, minmax(130px, 1fr));
     column-gap: var(--gap); min-width: 1140px;
@@ -139,6 +141,11 @@
 
   /* loop-back arrows: a U under Code→Test, an upside-down U over Code←Review */
   .loop { position: relative; z-index: 1; border: 3px solid var(--line); height: 34px; transition: border-color 0.4s; }
+  /* The loops span several grid columns; their margins move the vertical lines onto the boxes.
+     One column is (span width - gaps) / number of columns, so:
+     tests (2 columns, 1 gap):  (100% - gap) / 4    = half a column  -> lines at the Code and Test centres
+     review (3 columns, 2 gaps): (100% - 2gap) / 6  = half a column  -> right line at the Review centre
+                                 (100% - 2gap) / 15 = a fifth of a column -> left line clear of the attempt badge */
   .loop.tests { grid-row: 3; grid-column: 4 / 6; border-top: none; border-radius: 0 0 14px 14px;
                 margin: 0 calc((100% - var(--gap)) / 4); }
   .loop.review { grid-row: 1; grid-column: 4 / 7; border-bottom: none; border-radius: 14px 14px 0 0;
@@ -219,7 +226,8 @@
 <div id="hint" class="hint"></div>
 
 <section id="banner" class="banner" hidden>
-  <span class="status"></span><span class="why"></span><span class="where"></span>
+  <span class="status"></span><span class="why"></span>
+  <span class="where"><button class="readme" id="open-readme" type="button">Open app README</button><span class="zip"></span></span>
 </section>
 
 <section id="checkpoint" class="checkpoint" hidden></section>
@@ -285,7 +293,7 @@ let selected = null;    // station shown in the details panel
 let tab = "prompt";
 let loadedKey = null;   // what the details panel currently shows
 let shownCheckpoint = null;
-let loopsShown = { tests: 0, review: 0 };
+let loopsShown = null;  // loop counts already on screen; null until the first drawing (no flash on refresh)
 let feedShown = -1;
 let startError = "";
 
@@ -309,11 +317,12 @@ function derive(evts) {
   for (const st of STATIONS) s.stations[st.id] = { state: "waiting", attempt: 0, note: "" };
 
   for (const e of evts) {
+    if (s.startT === null) s.startT = e.t;
     s.lastT = e.t;
     const box = s.stations[e.station];
     switch (e.type) {
       case "run_started":
-        Object.assign(s, { started: true, request: e.request, replay: !!e.replay, startT: e.t });
+        Object.assign(s, { started: true, request: e.request, replay: !!e.replay });
         s.stations.request.state = "passed";
         s.feed.push({ t: e.t, text: "run started", kind: "milestone" });
         break;
@@ -392,7 +401,9 @@ function render() {
   pill.textContent = s.finished ? "Finished" : running ? "Running" : "Idle";
   pill.className = "pill" + (s.finished ? " finished" : running ? " running" : "");
   if (s.startT) {
-    const end = s.finished ? s.lastT : Math.max(s.lastT, Date.now() / 1000);
+    // From the first event to the last; only a live, unfinished run keeps counting with the clock.
+    const live = running && !s.finished && !(s.replay || server.replay);
+    const end = live ? Math.max(s.lastT, Date.now() / 1000) : s.lastT;
     const secs = Math.max(0, Math.round(end - s.startT));
     $("clock").textContent = `run time ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
   } else {
@@ -426,6 +437,7 @@ function render() {
     badge.hidden = info.attempt < 2;
     badge.textContent = st.id === "review" ? `round ${info.attempt}` : `attempt ${info.attempt}`;
   }
+  if (!loopsShown) loopsShown = { tests: s.testLoops, review: s.reworks };
   drawLoop("tests", s.testLoops);
   drawLoop("review", s.reworks);
 
@@ -455,8 +467,9 @@ function drawBanner(s) {
   banner.querySelector(".status").textContent = s.finished.replaceAll("_", " ");
   banner.querySelector(".why").textContent = STATUS_TEXT[s.finished] || "";
   const pkg = s.written.package || [];
-  banner.querySelector(".where").textContent =
-    pkg.length ? "Output: " + pkg.join("  ·  ") + "   (click Package to read the README)" : "";
+  const zip = pkg.find((p) => p.endsWith(".zip"));
+  $("open-readme").hidden = !pkg.length;
+  banner.querySelector(".zip").textContent = zip ? "Zip: " + zip : "";
 }
 
 function drawFeed(s) {
@@ -631,7 +644,7 @@ async function poll() {
     server = state;
     if (data.run !== runId) {                 // a new run replaced the old one: start over
       runId = data.run;
-      events = []; loadedKey = null; shownCheckpoint = null; feedShown = -1;
+      events = []; loadedKey = null; shownCheckpoint = null; feedShown = -1; loopsShown = null;
       if (since > 0) { polling = false; return await poll(); }
     }
     for (const e of data.events) if (e.i === events.length) events.push(e);
@@ -653,6 +666,11 @@ $("start").addEventListener("submit", async (event) => {
     startError = error.message;
   }
   poll();
+});
+
+$("open-readme").addEventListener("click", () => {
+  selected = "package"; tab = "files"; render();
+  $("details-title").scrollIntoView({ behavior: "smooth" });
 });
 
 for (const b of document.querySelectorAll(".tab")) {

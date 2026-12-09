@@ -13,8 +13,19 @@ from tests.fakes import DEMO_REPLIES, FakeLLM
 
 # ---------------------------------------------------------------- helpers
 
+SERVERS = []
+
+
+@pytest.fixture(autouse=True)
+def shut_servers_down():
+    yield
+    while SERVERS:
+        SERVERS.pop().shutdown()
+
+
 def serve(d) -> str:
     server = d.serve("127.0.0.1", 0)
+    SERVERS.append(server)
     host, port = server.server_address[:2]
     return f"http://{host}:{port}"
 
@@ -36,9 +47,9 @@ def get_status(url: str) -> int:
         return error.code
 
 
-def post_json(url: str, body: dict) -> tuple[int, dict]:
+def post_json(url: str, body: dict, headers: dict | None = None) -> tuple[int, dict]:
     request = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
-                                     headers={"Content-Type": "application/json"}, method="POST")
+                                     headers={"Content-Type": "application/json", **(headers or {})}, method="POST")
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
             return response.status, json.loads(response.read() or b"{}")
@@ -92,6 +103,7 @@ def test_checkpoint_post_unblocks(tmp_path):
     d = dashboard.Dashboard(start_run=lambda req, d: got.append(d.checkpoint("spec")))
     url = serve(d)
     post_json(url + "/api/start", {"request": "a"})
+    wait_until(lambda: d._waiting_for == "approve_spec")  # answers are only accepted while the run waits
     post_json(url + "/api/checkpoint", {"decision": "approve", "feedback": ""})
     wait_until(lambda: got == [("approve", "")])
 
@@ -137,6 +149,7 @@ def test_ask_human_returns_feedback(tmp_path):
     d = dashboard.Dashboard(start_run=lambda req, d: got.append(d.ask_human("which currency?")))
     url = serve(d)
     post_json(url + "/api/start", {"request": "a"})
+    wait_until(lambda: d._waiting_for == "question")
     post_json(url + "/api/checkpoint", {"decision": "answered", "feedback": "euro"})
     wait_until(lambda: got == ["euro"])
 
@@ -150,7 +163,69 @@ def test_ui_without_key_exits_2_before_serving(monkeypatch):
 
 def test_ui_port_busy_returns_1(monkeypatch, capsys):
     taken = dashboard.Dashboard(start_run=lambda req, d: None).serve("127.0.0.1", 0)
+    SERVERS.append(taken)
     monkeypatch.setattr(factory.config, "UI_PORT", taken.server_address[1])
+    monkeypatch.setattr("webbrowser.open", lambda url: None)
+
+    def stop_waiting(seconds):  # if the port were wrongly shared, end the serve loop instead of hanging
+        raise KeyboardInterrupt
+    monkeypatch.setattr(factory.time, "sleep", stop_waiting)
     assert factory.main(["--ui", "--fake"]) == 1
     assert "is busy" in capsys.readouterr().out
-    taken.shutdown()
+
+
+# ---------------------------------------------------------------- only this machine's page may drive the factory
+
+def test_text_plain_post_is_415(server_url, dash):
+    request = urllib.request.Request(server_url + "/api/start", data=b'{"request": "x"}',
+                                     headers={"Content-Type": "text/plain"}, method="POST")
+    with pytest.raises(urllib.error.HTTPError) as error:
+        urllib.request.urlopen(request, timeout=5)
+    assert error.value.code == 415 and not dash.running
+
+
+def test_foreign_host_is_403(server_url):
+    request = urllib.request.Request(server_url + "/api/events?since=0", headers={"Host": "evil.example:8765"})
+    with pytest.raises(urllib.error.HTTPError) as error:
+        urllib.request.urlopen(request, timeout=5)
+    assert error.value.code == 403
+
+
+def test_foreign_origin_post_is_403(server_url, dash):
+    assert post_json(server_url + "/api/start", {"request": "x"}, {"Origin": "https://evil.example"})[0] == 403
+    assert not dash.running
+
+
+def test_localhost_origin_is_allowed(server_url, dash):
+    port = server_url.rsplit(":", 1)[1]
+    status, _ = post_json(server_url + "/api/start", {"request": "x"},
+                          {"Origin": f"http://localhost:{port}", "Host": f"localhost:{port}"})
+    assert status == 202
+    wait_until(lambda: not dash.running)
+
+
+# ---------------------------------------------------------------- answers only when something is waiting
+
+def test_answer_with_nothing_waiting_is_409_and_not_kept(tmp_path):
+    got = []
+    d = dashboard.Dashboard(start_run=lambda req, d: got.append(d.checkpoint("spec")))
+    url = serve(d)
+    assert post_json(url + "/api/checkpoint", {"decision": "approve", "feedback": ""})[0] == 409
+    post_json(url + "/api/start", {"request": "a"})
+    wait_until(lambda: d._waiting_for == "approve_spec")
+    time.sleep(0.2)
+    assert got == []  # the early answer was not queued: the checkpoint still waits
+    assert post_json(url + "/api/checkpoint", {"decision": "stop", "feedback": ""})[0] == 200
+    wait_until(lambda: got == [("stop", "")])
+    assert post_json(url + "/api/checkpoint", {"decision": "stop", "feedback": ""})[0] == 409  # second tab
+
+
+def test_answer_that_does_not_fit_is_400(tmp_path):
+    got = []
+    d = dashboard.Dashboard(start_run=lambda req, d: got.append(d.checkpoint("spec")))
+    url = serve(d)
+    post_json(url + "/api/start", {"request": "a"})
+    wait_until(lambda: d._waiting_for == "approve_spec")
+    assert post_json(url + "/api/checkpoint", {"decision": "answered", "feedback": "x"})[0] == 400
+    assert post_json(url + "/api/checkpoint", {"decision": "approve", "feedback": ""})[0] == 200
+    wait_until(lambda: got == [("approve", "")])

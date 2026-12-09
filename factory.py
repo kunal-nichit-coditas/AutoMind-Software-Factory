@@ -4,6 +4,7 @@ Read `run_factory` top to bottom; it is the whole cycle:
 spec -> blocker handling -> optional approval -> plan -> test gate -> review gate -> package.
 """
 import argparse
+import errno
 import shutil
 import sys
 import time
@@ -242,8 +243,11 @@ def serve_dashboard(args: argparse.Namespace) -> int:
     dash = Dashboard(start_run, approve_spec=args.approve_spec)
     try:
         server = dash.serve(config.UI_HOST, config.UI_PORT)
-    except OSError:
-        print(f"port {config.UI_PORT} is busy — close the other factory window or change UI_PORT in config.py")
+    except OSError as error:
+        if error.errno == errno.EADDRINUSE or getattr(error, "winerror", None) == 10048:
+            print(f"port {config.UI_PORT} is busy — close the other factory window or change UI_PORT in config.py")
+        else:
+            print(f"could not start the dashboard on {config.UI_HOST}:{config.UI_PORT}: {error}")
         return 1
 
     url = f"http://{config.UI_HOST}:{config.UI_PORT}/"
