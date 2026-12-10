@@ -43,13 +43,18 @@ def read_env_file(path: Path) -> dict[str, str]:
     return values
 
 
-def get_api_key(env_file: Path = ROOT / ".env") -> str | None:
-    """Find the API key (case-insensitive name). Real environment wins over the env file."""
-    wanted = API_KEY_NAME.lower()
-    for name, value in os.environ.items():
-        if name.lower() == wanted and value:
+def get_env(name: str, env_file: Path = ROOT / ".env") -> str | None:
+    """Find a variable (case-insensitive name). Real environment wins over the env file; blank is None."""
+    wanted = name.lower()
+    for key, value in os.environ.items():
+        if key.lower() == wanted and value:
             return value
-    for name, value in read_env_file(env_file).items():
-        if name.lower() == wanted and value:
+    for key, value in read_env_file(env_file).items():
+        if key.lower() == wanted and value:
             return value
     return None
+
+
+def get_api_key(env_file: Path = ROOT / ".env") -> str | None:
+    """Find the Gemini API key (see get_env)."""
+    return get_env(API_KEY_NAME, env_file)

@@ -68,3 +68,15 @@ python -m pytest -q      # its tests
    data through this tool. Use made-up examples only.
 2. **The generated code runs on your machine.** Glance at it before you run it. Tests run in a
    separate pytest process with a timeout, but that is not a sandbox.
+
+## v2 setup
+
+1. Install Aider (the coding node), then check it:
+
+```
+uv tool install --python 3.12 aider-chat
+aider --version
+```
+
+2. Copy `factory.example.toml` to `factory.toml` and fill in your model endpoints. Put API keys
+   in `.env` under the names given by each role's `key_env` (e.g. `OPENWEIGHT_API_KEY`).
