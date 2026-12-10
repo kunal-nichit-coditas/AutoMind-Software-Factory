@@ -33,6 +33,7 @@ class FakeUpstream:
             def do_POST(self):
                 length = int(self.headers.get("Content-Length") or 0)
                 outer.seen.append({"path": self.path, "auth": self.headers.get("Authorization"),
+                                   "agent": self.headers.get("User-Agent"),
                                    "body": self.rfile.read(length)})
                 data = json.dumps(outer.body).encode()
                 self.send_response(outer.status)
@@ -76,7 +77,9 @@ def test_ask_roundtrip_counts_tokens_and_swaps_key(setup):
     assert usage[0]["status"] == 200
     assert upstream.seen[0]["auth"] == f"Bearer {REAL_KEY}"
     assert upstream.seen[0]["path"] == "/v1/chat/completions"
-    assert "via-proxy" not in json.dumps(upstream.seen[0]["auth"])
+    assert "via-proxy" not in upstream.seen[0]["auth"]
+    assert b"via-proxy" not in upstream.seen[0]["body"]
+    assert upstream.seen[0]["agent"] == "AutoMind-Factory/2"
     assert REAL_KEY not in json.dumps(log.since(0))
 
 
@@ -123,3 +126,50 @@ def test_streaming_request_forwarded_with_unknown_tokens(setup):
     assert upstream.seen[0]["path"] == "/v1/chat/completions?x=1"
     usage = [e for e in log.since(0) if e["type"] == "llm_usage"][0]
     assert usage["prompt_tokens"] is None and usage["completion_tokens"] is None
+
+
+def test_concurrent_requests_each_counted(setup):
+    _, log, proxy = setup
+    ask = make_role_ask(proxy, "coder", "m")
+    threads = [threading.Thread(target=ask, args=("s", "sys", "hi")) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len([e for e in log.since(0) if e["type"] == "llm_usage"]) == 5
+
+
+def test_unreachable_upstream_is_502_and_logged():
+    log = EventLog(None, echo=False)
+    closed = FakeUpstream()
+    closed.close()
+    roles = {"coder": ModelRole(base_url=closed.base_url, model="m", key_env="K")}
+    proxy = UsageProxy(roles, log, key_lookup=lambda name: REAL_KEY)
+    proxy.start()
+    try:
+        request = urllib.request.Request(proxy.url_for("coder") + "/chat/completions", data=b"{}", method="POST")
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(request)
+        assert error.value.code == 502
+    finally:
+        proxy.stop()
+    usage = [e for e in log.since(0) if e["type"] == "llm_usage"]
+    assert usage[0]["status"] == 502 and usage[0]["prompt_tokens"] is None
+
+
+def test_missing_key_logged_and_non_completion_paths_silent(setup):
+    _, log, proxy = setup
+    proxy.key_lookup = lambda name: None
+    request = urllib.request.Request(proxy.url_for("coder") + "/chat/completions", data=b"{}", method="POST")
+    with pytest.raises(urllib.error.HTTPError):
+        urllib.request.urlopen(request)
+    assert [e["status"] for e in log.since(0) if e["type"] == "llm_usage"] == [500]
+    with pytest.raises(urllib.error.HTTPError):  # 500 again, but on /models: no usage event
+        urllib.request.urlopen(proxy.url_for("coder") + "/models")
+    assert len(log.since(0)) == 1
+
+
+def test_url_for_before_start_raises():
+    proxy = UsageProxy({}, EventLog(None, echo=False))
+    with pytest.raises(RuntimeError, match="proxy not started"):
+        proxy.url_for("coder")
