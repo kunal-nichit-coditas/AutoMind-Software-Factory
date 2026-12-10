@@ -79,6 +79,35 @@ def format_event(event: dict) -> str:
         return f"{mark} {station} {event.get('status', '')}"
     if kind == "run_finished":
         return f"■ RUN FINISHED: {event.get('status', '')}"
+    if kind == "stage":
+        return f"■ STAGE {event.get('name', '')}"
+    if kind == "task_started":
+        return f"▶ TASK {event.get('id', '')} {event.get('title', '')} (attempt {event.get('attempt', 1)})"
+    if kind == "task_finished":
+        mark = "✔" if event.get("status") in ("done", "passed", "merged") else "✘"
+        return f"{mark} TASK {event.get('id', '')} {event.get('status', '')}"
+    if kind == "gate_result":
+        if event.get("ok"):
+            return "  ✓ gates passed"
+        return f"  ✗ gates failed: {event.get('notes', '')}"
+    if kind == "pr":
+        if event.get("mode") == "local":
+            return "  ⇄ local merge"
+        return f"  ⇄ {'merged ' if event.get('merged') else ''}PR {event.get('url', '')}"
+    if kind == "llm_usage":
+        tokens_in, tokens_out = event.get("prompt_tokens"), event.get("completion_tokens")
+        tokens = "? tokens" if tokens_in is None else f"{tokens_in}→{tokens_out} tokens"
+        return f"  · {event.get('role', '')} {tokens} {event.get('seconds', 0):.1f}s"
+    if kind == "report_sent":
+        if event.get("ok"):
+            return "  ↑ report sent"
+        return f"  ↑ report failed: {event.get('error', '')}"
+    if kind == "change_request_received":
+        return f"  ✎ change request {event.get('id', '')}: {event.get('text', '')}"
+    if kind == "change_request_applied":
+        return f"  ✔ change request {event.get('id', '')} applied: {event.get('summary', '')}"
+    if kind == "human_input":
+        return f"  ✋ human: {event.get('question', '')} → {event.get('answer', '')}"
     return f"· {kind}"
 
 
