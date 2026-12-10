@@ -42,15 +42,12 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
-def run_cmd(cmd: str, cwd: Path, timeout: int, env: dict | None = None) -> CmdResult:
-    """Run a shell command; combined output (last 20 000 chars); kill the tree on timeout."""
-    if not cmd.strip():
-        return CmdResult(True, None, "(no command)", 0.0, False)
-    full_env = {**os.environ, **env} if env else None
+def _execute(popen_args, shell: bool, cwd: Path, timeout: int, env: dict | None) -> CmdResult:
+    """Start the process, wait with a timeout, kill the whole tree on timeout."""
     start = time.time()
     try:
         proc = subprocess.Popen(
-            cmd, shell=True, cwd=str(cwd), env=full_env,
+            popen_args, shell=shell, cwd=str(cwd), env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=(sys.platform != "win32"))
     except OSError as exc:
@@ -69,6 +66,19 @@ def run_cmd(cmd: str, cwd: Path, timeout: int, env: dict | None = None) -> CmdRe
     code = None if timed_out else proc.returncode
     return CmdResult(ok=(code == 0), code=code, output=text,
                      seconds=round(time.time() - start, 2), timed_out=timed_out)
+
+
+def run_cmd(cmd: str, cwd: Path, timeout: int, env: dict | None = None) -> CmdResult:
+    """Run a shell command; combined output (last 20 000 chars); kill the tree on timeout."""
+    if not cmd.strip():
+        return CmdResult(True, None, "(no command)", 0.0, False)
+    full_env = {**os.environ, **env} if env else None
+    return _execute(cmd, True, cwd, timeout, full_env)
+
+
+def run_args(args: list[str], cwd: Path, timeout: int, env: dict) -> CmdResult:
+    """Run a program from a list (no shell) with exactly `env` as its environment."""
+    return _execute(args, False, cwd, timeout, env)
 
 
 # -------------------------------------------------------------- detection
