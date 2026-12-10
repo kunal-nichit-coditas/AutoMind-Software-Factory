@@ -7,8 +7,8 @@ from v2.stations.plan2 import _clean_depends, _clean_paths, _extract_json_array
 from v2.stations.scout import CodebaseInfo
 from v2.tasks import Task, save_tasks
 
-LOCKED = ("done", "failed")  # finished tasks are never rewritten; a follow-up task is added instead
-PARSE_ERRORS = (ValueError, TypeError, IndexError, KeyError, AttributeError)
+LOCKED = ("done", "failed", "running", "skipped", "cancelled")  # finished tasks are never rewritten; a follow-up task is added instead
+CHANGE_ERRORS = (Exception,)  # bad replies AND model/transport failures both end in the fallback task
 
 SYSTEM = """You are a software architect. A change request arrived while a build is in progress. Update the spec and the task list.
 
@@ -30,16 +30,33 @@ def _describe(tasks: list[Task]) -> str:
                      for t in tasks)
 
 
-def _parse_reply(reply: str) -> tuple[str, str, dict]:
+def _check_spec(old: str, new: str) -> None:
+    """Refuse a truncated or lossy spec: keep its size, its `## ` headings and every AC id."""
+    if len(new) < len(old) * 0.5:
+        raise ValueError("the new spec is less than half the length of the old one")
+    old_headings = re.findall(r"^##\s.*$", old, re.M)
+    if old_headings and not any(h in new for h in old_headings):
+        raise ValueError("the new spec lost every section heading of the old one")
+    lost = sorted(set(re.findall(r"AC\d+", old)) - set(re.findall(r"AC\d+", new)))
+    if lost:
+        raise ValueError(f"the new spec dropped acceptance criteria {lost}; keep them all")
+
+
+def _parse_reply(reply: str, old_spec: str) -> tuple[str, str, dict]:
     items = _extract_json_array(reply)
     data = items[0] if len(items) == 1 and isinstance(items[0], dict) else None
     if data is None or not str(data.get("spec", "")).strip() or not isinstance(data.get("ops"), dict):
         raise ValueError('expected a JSON object with "spec" and "ops"')
+    _check_spec(old_spec, str(data["spec"]))
     return str(data["spec"]), str(data.get("summary", "")), data["ops"]
 
 
+def _number(task_id: str) -> int:
+    return max((int(d) for d in re.findall(r"\d+", task_id)), default=0)
+
+
 def _next_number(tasks: list[Task]) -> int:
-    return max((int(t.id[1:]) for t in tasks if re.fullmatch(r"T\d+", t.id)), default=0) + 1
+    return max((int(d) for t in tasks for d in re.findall(r"\d+", t.id)), default=0) + 1
 
 
 def _apply_ops(run: RunV2, ops: dict, tasks: list[Task]) -> tuple[list[Task], list[str]]:
@@ -56,7 +73,10 @@ def _apply_ops(run: RunV2, ops: dict, tasks: list[Task]) -> tuple[list[Task], li
         return task
 
     for item in ops.get("update") or []:
-        task = editable(item.get("id") if isinstance(item, dict) else item, "update")
+        if not isinstance(item, dict):
+            run.log.emit("decision", text=f"change request: ignored a malformed update entry {item!r}")
+            continue
+        task = editable(item.get("id"), "update")
         if task is None:
             continue
         for key in UPDATABLE:
@@ -72,7 +92,7 @@ def _apply_ops(run: RunV2, ops: dict, tasks: list[Task]) -> tuple[list[Task], li
             task.files_to_read = _clean_paths(run, task.id, item["files_to_read"], must_exist=True)
         if "depends_on" in item:
             ids = {t.id: t.id for t in tasks}
-            task.depends_on = _clean_depends(run, task.id, item["depends_on"], ids, int(task.id[1:]))
+            task.depends_on = _clean_depends(run, task.id, item["depends_on"], ids, _number(task.id))
         task.status = "pending"
         applied.append(f"updated {task.id}")
     if ops.get("update"):
@@ -82,7 +102,7 @@ def _apply_ops(run: RunV2, ops: dict, tasks: list[Task]) -> tuple[list[Task], li
     for task_id in ops.get("cancel") or []:
         task = editable(task_id, "cancel")
         if task is not None:
-            task.status = "skipped"
+            task.status = "cancelled"
             task.notes = "cancelled by change request"
             cancelled.append(task.id)
     if ops.get("cancel"):
@@ -105,7 +125,7 @@ def _apply_ops(run: RunV2, ops: dict, tasks: list[Task]) -> tuple[list[Task], li
             files_to_read=_clean_paths(run, new_id, item.get("files_to_read"), must_exist=True),
             acs=[str(a) for a in item.get("acs") or []], test_expectation=str(item.get("test_expectation", "")),
             no_test=bool(item.get("no_test", False)),
-            depends_on=_clean_depends(run, new_id, item.get("depends_on"), ids, int(new_id[1:]))))
+            depends_on=_clean_depends(run, new_id, item.get("depends_on"), ids, _number(new_id))))
     if ops.get("add"):
         run.log.emit("decision", text=f"change request: added {[t.id for t in added]}")
     applied += [f"added {t.id}: {t.title}" for t in added]
@@ -117,16 +137,17 @@ def apply_change(run: RunV2, cr_id: str, text: str, spec: str, tasks: list[Task]
     """Ask the planner how the change request alters spec and tasks; fall back to one extra task."""
     run.log.emit("station_started", station="change", attempt=1)
     prompt = (f"Change request {cr_id}:\n{text}\n\nCurrent spec:\n{spec}\n\nCurrent tasks:\n{_describe(tasks)}\n")
-    reply = run.call("planner", "change", SYSTEM, prompt)
     try:
-        new_spec, summary, ops = _parse_reply(reply)
-    except PARSE_ERRORS as first_error:
+        reply = run.call("planner", "change", SYSTEM, prompt)
+        new_spec, summary, ops = _parse_reply(reply, spec)
+    except CHANGE_ERRORS as first_error:
         run.log.emit("decision", text=f"change reply invalid ({first_error}) → asking for a repair")
+        reply = locals().get("reply", "")
         repair = (f"{prompt}\nYour previous reply was rejected. Error: {first_error}\n"
                   f"Previous reply:\n{reply[:3000]}\n\nReply again with a valid JSON object only.")
         try:
-            new_spec, summary, ops = _parse_reply(run.call("planner", "change", SYSTEM, repair))
-        except PARSE_ERRORS as second_error:
+            new_spec, summary, ops = _parse_reply(run.call("planner", "change", SYSTEM, repair), spec)
+        except CHANGE_ERRORS as second_error:
             run.log.emit("decision", text=f"change reply still invalid ({second_error}) → fallback task")
             new_spec = f"{spec.rstrip()}\n\n## Change requests\n- {cr_id}: {text}\n"
             summary = "Fallback: change request recorded in the spec and added as one task."

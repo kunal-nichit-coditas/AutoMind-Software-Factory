@@ -3,6 +3,7 @@ import json
 import os
 import re
 import threading
+import time
 import urllib.request
 import uuid
 from pathlib import Path
@@ -12,28 +13,31 @@ from v2.runctx2 import RunV2
 CR_FILE = re.compile(r"^CR-(\d+)\.md$")
 POLL_URL_EVERY_S = 30
 POLL_URL_TIMEOUT_S = 10
+URL_BODY_CHARS = 20_000
+DROPPED_FILE_MIN_AGE_S = 2  # a file touched more recently may still be half written
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace")
 
 
 def _next_number(inbox: Path, processed: list[str]) -> int:
     """One more than the highest CR number seen in the inbox files or the processed list."""
     numbers = [int(m.group(1)) for p in inbox.iterdir() if (m := CR_FILE.match(p.name))]
-    numbers += [int(i[3:]) for i in processed if re.fullmatch(r"CR-\d+", i)]
+    numbers += [int(m.group(1)) for i in processed if (m := re.fullmatch(r"CR-(\d+)", str(i)))]
     return max(numbers, default=0) + 1
 
 
-def submit_to_repo(repo: Path, text: str) -> str:
-    """Drop a change request into `<repo>/.factory/inbox/` from another process; returns its `CR-<n>` id.
+def _link_new(inbox: Path, text: str, first_number: int) -> str:
+    """Write `text` to a temp file, then hard-link it to the first free `CR-<n>.md`; returns the id.
 
-    The text is written to a temp file first and then hard-linked to the final name, which
-    fails if the name is taken, so a half-written file is never seen and ids never collide.
+    The temp file means a half-written file is never seen; the link fails if the name is taken,
+    so ids never collide even between processes.
     """
-    inbox = Path(repo) / ".factory" / "inbox"
-    inbox.mkdir(parents=True, exist_ok=True)
     temp = inbox / f".tmp-{uuid.uuid4().hex}"
     temp.write_text(text, encoding="utf-8", newline="\n")
     try:
-        processed = ChangeInbox.read_processed(inbox)
-        number = _next_number(inbox, processed)
+        number = first_number
         while True:
             try:
                 os.link(temp, inbox / f"CR-{number}.md")
@@ -42,6 +46,13 @@ def submit_to_repo(repo: Path, text: str) -> str:
                 number += 1
     finally:
         temp.unlink(missing_ok=True)
+
+
+def submit_to_repo(repo: Path, text: str) -> str:
+    """Drop a change request into `<repo>/.factory/inbox/` from another process; returns its `CR-<n>` id."""
+    inbox = Path(repo) / ".factory" / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    return _link_new(inbox, text, _next_number(inbox, ChangeInbox.read_processed(inbox)))
 
 
 class ChangeInbox:
@@ -62,8 +73,8 @@ class ChangeInbox:
     def read_processed(inbox: Path) -> list[str]:
         path = inbox / "processed.json"
         try:
-            return list(json.loads(path.read_text(encoding="utf-8")))
-        except (OSError, ValueError):
+            return [str(i) for i in json.loads(_read(path))]
+        except (OSError, ValueError, TypeError):
             return []
 
     def submit(self, text: str, source: str = "dashboard") -> str:
@@ -72,9 +83,7 @@ class ChangeInbox:
             return self._store(text, source)
 
     def _store(self, text: str, source: str) -> str:
-        number = _next_number(self.dir, self.read_processed(self.dir))
-        cr_id = f"CR-{number}"
-        (self.dir / f"{cr_id}.md").write_text(text, encoding="utf-8", newline="\n")
+        cr_id = _link_new(self.dir, text, _next_number(self.dir, self.read_processed(self.dir)))
         self._announced.add(cr_id)
         self.run.log.emit("change_request_received", id=cr_id, text=text, source=source)
         return cr_id
@@ -89,7 +98,7 @@ class ChangeInbox:
             for path in self.dir.iterdir():
                 match = CR_FILE.match(path.name)
                 if match and path.stem not in done:
-                    found.append((int(match.group(1)), path.stem, path.read_text(encoding="utf-8")))
+                    found.append((int(match.group(1)), path.stem, _read(path)))
             found.sort()
             for _, cr_id, text in found:
                 if cr_id not in self._announced:  # e.g. written by `submit_to_repo` or left from a restart
@@ -102,24 +111,32 @@ class ChangeInbox:
             done = self.read_processed(self.dir)
             if cr_id not in done:
                 done.append(cr_id)
-                (self.dir / "processed.json").write_text(json.dumps(done), encoding="utf-8", newline="\n")
+                temp = self.dir / f".tmp-{uuid.uuid4().hex}"
+                temp.write_text(json.dumps(done), encoding="utf-8", newline="\n")
+                os.replace(temp, self.dir / "processed.json")
 
     def _adopt_dropped_files(self) -> None:
         """Rename any other `.md`/`.txt` file in the inbox to the next `CR-<n>.md`."""
         for path in sorted(self.dir.iterdir()):
             if path.suffix.lower() in (".md", ".txt") and not CR_FILE.match(path.name):
-                text = path.read_text(encoding="utf-8")
+                try:
+                    too_new = time.time() - path.stat().st_mtime < DROPPED_FILE_MIN_AGE_S
+                    text = _read(path).strip()
+                except OSError:
+                    continue
+                if too_new or not text:
+                    continue
                 self._store(text, "file")
-                path.unlink()
+                path.unlink(missing_ok=True)
 
     def _poll_url(self) -> None:
         """GET the URL (at most every 30 s); a new non-empty body becomes a change request."""
         now = self.run.clock()
-        if not self.poll_url or now - self._last_url_poll < POLL_URL_EVERY_S:
+        if not self.poll_url.startswith(("http://", "https://")) or now - self._last_url_poll < POLL_URL_EVERY_S:
             return
         self._last_url_poll = now
         try:
-            body = self._fetch(self.poll_url).strip()
+            body = self._fetch(self.poll_url).strip()[:URL_BODY_CHARS]
         except Exception as error:  # network trouble must never stop the run
             message = str(error)
             if message != self._last_url_error:
@@ -134,4 +151,4 @@ class ChangeInbox:
     @staticmethod
     def _fetch(url: str) -> str:
         with urllib.request.urlopen(url, timeout=POLL_URL_TIMEOUT_S) as response:
-            return response.read().decode("utf-8", errors="replace")
+            return response.read(URL_BODY_CHARS * 4).decode("utf-8", errors="replace")
