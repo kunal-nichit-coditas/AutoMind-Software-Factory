@@ -16,8 +16,7 @@ from pathlib import Path
 GIT_TIMEOUT = 120
 GH_TIMEOUT = 120
 CLONE_TIMEOUT = 600
-# Never stage secrets files, at any depth (.env, .env.local, sub/.env, ...).
-NEVER_STAGED = [".env", ".env.*", ":(glob)**/.env", ":(glob)**/.env.*"]
+STAGE_CHUNK = 100  # paths per `git add` call (Windows limits the command-line length)
 TRAILER = "Co-Authored-By: AutoMind Factory <automind@localhost>"
 FALLBACK_IDENTITY = ["-c", "user.name=AutoMind Factory", "-c", "user.email=automind@localhost"]
 
@@ -118,14 +117,51 @@ def tracked_files(repo: Path, ref: str) -> list[str]:
     return [line for line in out.splitlines() if line]
 
 
-def _stage(repo: Path, exclude: list[str] | None = None) -> None:
-    """Stage all changes, then unstage secrets files and `exclude`.
+def is_env_file(path: str) -> bool:
+    """Secrets files, at any depth: `.env`, `.env.local`, `sub/.env.prod`, ..."""
+    name = path.rsplit("/", 1)[-1]
+    return name == ".env" or name.startswith(".env.")
 
-    (Unstaging afterwards, rather than `:(exclude)` pathspecs on `git add`, because git
-    refuses an add whose exclude pathspec names a gitignored file, e.g. an ignored `.env`.)
+
+def _pending_paths(repo: Path) -> list[str]:
+    """Every changed or new (not ignored) path in the working tree; both names of a rename."""
+    proc = _run(["git", "-c", "core.quotepath=false", "status", "--porcelain", "-uall", "-z"], Path(repo), GIT_TIMEOUT)
+    if proc.returncode != 0:
+        raise GitError(f"`git status` failed: {(proc.stderr or '').strip()[-800:]}")
+    entries = (proc.stdout or "").split("\0")
+    paths, i = [], 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        status, path = entry[:2], entry[3:]
+        paths.append(path)
+        if "R" in status or "C" in status:  # -z puts the original name in the next entry
+            if i < len(entries) and entries[i]:
+                paths.append(entries[i])
+            i += 1
+    return paths
+
+
+def _stage(repo: Path, exclude: list[str] | None = None) -> None:
+    """Stage every change except secrets files and the `exclude` paths (files or folders).
+
+    Those are never staged at all, so their content never reaches `.git/objects`.
     """
-    git(["add", "-A", "--", "."], repo)
-    git(["reset", "-q", "--", *NEVER_STAGED, *(exclude or [])], repo)
+    excluded = [e.rstrip("/") for e in exclude or []]
+
+    def wanted(path: str) -> bool:
+        return not is_env_file(path) and not any(path == e or path.startswith(e + "/") for e in excluded)
+
+    paths = [p for p in _pending_paths(repo) if wanted(p)]
+    present = [p for p in paths if (Path(repo) / p).exists()]
+    gone = [p for p in paths if p not in present]  # deleted files: stage the deletion
+    for start in range(0, len(present), STAGE_CHUNK):
+        git(["--literal-pathspecs", "add", "-A", "--", *present[start:start + STAGE_CHUNK]], repo)
+    for start in range(0, len(gone), STAGE_CHUNK):
+        git(["--literal-pathspecs", "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--",
+             *gone[start:start + STAGE_CHUNK]], repo)
 
 
 def changed_files(repo: Path, base: str) -> list[str]:
