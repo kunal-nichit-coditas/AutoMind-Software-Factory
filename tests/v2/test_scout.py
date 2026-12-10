@@ -1,0 +1,90 @@
+import json
+import shutil
+
+import pytest
+
+from tests.fakes import FakeLLM
+from tests.v2.fixtures import make_no_tests_repo, make_node_repo, make_python_repo
+from v2.runctx2 import RunV2
+from v2.settings import Settings
+from v2.stations.scout import scout
+
+NOTES = "## Overview\nA calculator.\n## Risks\nNone."
+
+
+def make_run(repo, settings=None):
+    llm = FakeLLM({"scout": [NOTES]})
+    run = RunV2.create(repo, settings or Settings(), {"scout": llm}, echo=False, run_id="T")
+    return run, llm
+
+
+def events(repo):
+    lines = (repo / ".factory/events.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines]
+
+
+def test_scout_python_repo(tmp_path):
+    repo = make_python_repo(tmp_path)
+    run, llm = make_run(repo)
+    info = scout(run)
+    assert info.commands["test"] == "python -m pytest -q"
+    assert info.tests_available and (info.baseline_passed, info.baseline_failed) == (2, 0)
+    assert info.baseline_failing == set()
+    assert info.languages[".py"] == 2
+    assert (repo / ".factory/01-codebase.md").read_text(encoding="utf-8") == NOTES
+    saved = json.loads((repo / ".factory/codebase.json").read_text(encoding="utf-8"))
+    assert saved["baseline_passed"] == 2 and saved["baseline_failing"] == []
+    prompt = llm.calls[0][1]
+    assert "calc.py" in prompt and "test_calc.py" in prompt and "2 passed" in prompt
+    assert len(prompt) <= 24_000
+    evs = events(repo)
+    assert evs[1]["type"] == "stage" and evs[1]["name"] == "scout"
+    assert any(e["type"] == "decision" and "detected test command" in e["text"] for e in evs)
+
+
+@pytest.mark.skipif(shutil.which("node") is None or shutil.which("npm") is None, reason="node not installed")
+def test_scout_node_repo(tmp_path):
+    repo = make_node_repo(tmp_path)
+    run, _ = make_run(repo)
+    info = scout(run)
+    assert info.commands["test"] == "npm test"
+    assert info.tests_available and info.baseline_passed == 1
+
+
+def test_scout_without_runnable_tests(tmp_path):
+    repo = make_no_tests_repo(tmp_path)
+    run, _ = make_run(repo)
+    info = scout(run)
+    assert not info.tests_available and info.baseline_passed == 0
+    assert (repo / ".factory/01-codebase.md").exists()
+    assert any("without tests" in e.get("text", "") for e in events(repo))
+
+
+def test_scout_repo_map_used_and_failure_skipped(tmp_path):
+    repo = make_no_tests_repo(tmp_path)
+
+    class Engine:
+        def repo_map(self, run):
+            return "tool.py:\n  def main"
+
+    run, llm = make_run(repo)
+    scout(run, engine=Engine())
+    assert "def main" in llm.calls[0][1]
+
+    class Broken:
+        def repo_map(self, run):
+            raise RuntimeError("aider missing")
+
+    run, _ = make_run(repo)
+    scout(run, engine=Broken())
+    assert any("repo map unavailable" in e.get("text", "") for e in events(repo))
+
+
+def test_scout_override_command_unparsable_output(tmp_path):
+    repo = make_python_repo(tmp_path)
+    settings = Settings()
+    settings.commands["test"] = "python -c \"print('FAILED t.py::test_x'); raise SystemExit(1)\""
+    run, _ = make_run(repo, settings)
+    info = scout(run)
+    assert info.commands["test"].startswith("python -c")
+    assert not info.tests_available  # exit 1 and no parsable counts

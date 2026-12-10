@@ -1,0 +1,189 @@
+"""Scout station: read the codebase before touching it.
+
+Deterministic part first (file tree, languages, manifests, commands, a baseline test run),
+then one LLM call that turns those facts into `.factory/01-codebase.md`.
+"""
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from v2.commands import detect_commands, failing_test_ids, parse_test_counts, run_cmd
+from v2.repo import git
+from v2.runctx2 import RunV2
+
+MAX_TREE_PATHS = 400
+MAX_TEST_FILES = 50
+MAX_MANIFESTS = 4
+MANIFEST_LINES = 60
+README_LINES = 80
+README_PROMPT_LINES = 40
+REPO_MAP_CHARS = 6000
+PROMPT_CHARS = 24_000  # free models have small contexts
+
+MANIFEST_NAMES = ("package.json", "pyproject.toml", "setup.py", "go.mod", "pom.xml", "Cargo.toml", "Makefile")
+MANIFEST_PATTERNS = (re.compile(r"requirements.*\.txt$"), re.compile(r"build\.gradle.*$"),
+                     re.compile(r".*\.csproj$"))
+TEST_FILE = re.compile(r"(^|/)(tests?/|test_[^/]*\.py$|[^/]*_test\.(py|go)$|[^/]*\.(test|spec)\.[jt]sx?$|[^/]*Tests?\.java$)")
+
+SYSTEM = """You are the Scout of a software factory. You read facts about an existing codebase and write
+short, concrete notes that later stages (spec, plan, coder) rely on. Be specific: name real files and
+commands from the facts given; never invent files. If something is unknown, say so.
+
+Reply in markdown with exactly these sections, in this order:
+## Overview
+## Architecture
+## Key modules
+## Conventions   (naming, style, test layout)
+## Where this kind of change goes
+## Commands
+## Baseline
+## Risks
+"""
+
+
+@dataclass
+class CodebaseInfo:
+    commands: dict = field(default_factory=dict)
+    languages: dict[str, int] = field(default_factory=dict)
+    tests_available: bool = False
+    baseline_passed: int = 0
+    baseline_failed: int = 0
+    baseline_failing: set[str] = field(default_factory=set)
+    lint_available: bool = False
+    notes: str = ""
+
+    def to_json(self) -> str:
+        data = asdict(self)
+        data["baseline_failing"] = sorted(self.baseline_failing)
+        return json.dumps(data, indent=2)
+
+
+# ------------------------------------------------------------ deterministic facts
+
+def _list_files(repo: Path) -> list[str]:
+    return [line for line in git(["ls-files"], repo, check=False).splitlines() if line]
+
+
+def _tree_text(files: list[str]) -> str:
+    """The file list, or (for big repos) the first paths plus file counts per top directory."""
+    if len(files) <= MAX_TREE_PATHS:
+        return "\n".join(files)
+    per_dir = Counter(f.split("/")[0] if "/" in f else "(root)" for f in files)
+    counts = "\n".join(f"{name}: {n} files" for name, n in per_dir.most_common())
+    return "\n".join(files[:MAX_TREE_PATHS]) + f"\n... {len(files) - MAX_TREE_PATHS} more paths\n\nFiles per directory:\n{counts}"
+
+
+def _language_counts(files: list[str]) -> dict[str, int]:
+    return dict(Counter(Path(f).suffix.lower() or "(none)" for f in files).most_common())
+
+
+def _is_manifest(path: str) -> bool:
+    name = Path(path).name
+    return name in MANIFEST_NAMES or any(p.match(name) for p in MANIFEST_PATTERNS)
+
+
+def _head(path: Path, lines: int) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return "\n".join(text.splitlines()[:lines])
+
+
+def _readme(repo: Path, files: list[str]) -> str:
+    for f in files:
+        if "/" not in f and f.lower().startswith("readme"):
+            return _head(repo / f, README_LINES)
+    return ""
+
+
+# ------------------------------------------------------------ baseline
+
+def _run_baseline(run: RunV2, commands: dict) -> tuple[bool, int, int, set[str], bool, str]:
+    """Install, test and lint once. Returns (tests_available, passed, failed, failing, lint_ok, summary)."""
+    t = run.settings.timeouts
+    if commands.get("install"):
+        res = run_cmd(commands["install"], run.repo, t.install_s)
+        if not res.ok:
+            run.log.emit("decision", text=f"install failed ({'timed out' if res.timed_out else res.code}) → "
+                                          "continuing anyway, trying tests")
+    tests_available, passed, failed, failing = False, 0, 0, set()
+    summary = "no test command"
+    if commands.get("test"):
+        res = run_cmd(commands["test"], run.repo, t.test_s)
+        counts = parse_test_counts(res.output)
+        tests_available = not res.timed_out and (counts is not None or res.code == 0)
+        if tests_available:
+            passed, failed = counts or (0, 0)
+            failing = failing_test_ids(res.output)
+            summary = f"{passed} passed, {failed} failed"
+            run.log.emit("decision", text=f"baseline: {summary}")
+        else:
+            reason = "timed out" if res.timed_out else f"exit code {res.code}, unrecognised output"
+            summary = f"tests not runnable ({reason})"
+            run.log.emit("decision", text=f"baseline: {summary} → continuing without tests")
+    else:
+        run.log.emit("decision", text="no test command found → continuing without tests")
+    lint_available = False
+    if commands.get("lint"):
+        res = run_cmd(commands["lint"], run.repo, t.lint_s)
+        lint_available = not res.timed_out and res.code is not None
+        run.log.emit("decision", text=f"lint: {'clean' if res.ok else 'has existing findings'}"
+                                      if lint_available else "lint timed out → skipping lint")
+    return tests_available, passed, failed, failing, lint_available, summary
+
+
+# ------------------------------------------------------------ prompt
+
+def _build_prompt(repo: Path, files: list[str], languages: dict, commands: dict,
+                  baseline: str, repo_map: str) -> str:
+    manifests = [f for f in files if _is_manifest(f)][:MAX_MANIFESTS]
+    tests = [f for f in files if TEST_FILE.search(f)][:MAX_TEST_FILES]
+    parts = [
+        ("File tree", _tree_text(files)),
+        ("Languages (files per extension)", ", ".join(f"{k}: {v}" for k, v in languages.items())),
+        ("Manifests", "\n\n".join(f"--- {m} ---\n{_head(repo / m, MANIFEST_LINES)}" for m in manifests)),
+        ("README (head)", "\n".join(_readme(repo, files).splitlines()[:README_PROMPT_LINES])),
+        ("Test files", "\n".join(tests) or "(none found)"),
+        ("Detected commands", "\n".join(f"{k}: {v or '(none)'}" for k, v in commands.items())),
+        ("Baseline", baseline),
+        ("Repo map", repo_map[:REPO_MAP_CHARS] or "(not available)"),
+    ]
+    sections = [f"## {title}\n{body}" for title, body in parts]
+    return "\n\n".join(sections)[:PROMPT_CHARS]
+
+
+# ------------------------------------------------------------ station
+
+def scout(run: RunV2, engine=None) -> CodebaseInfo:
+    """Read the repo, run the baseline, ask the model for notes; save 01-codebase.md and codebase.json."""
+    run.log.emit("stage", name="scout")
+    files = _list_files(run.repo)
+    languages = _language_counts(files)
+    commands = detect_commands(run.repo, run.settings.commands)
+    for key in ("install", "test", "lint"):
+        if commands.get(key):
+            run.log.emit("decision", text=f"detected {key} command: {commands[key]}")
+
+    tests_available, passed, failed, failing, lint_available, baseline = _run_baseline(run, commands)
+
+    repo_map = ""
+    if engine is not None:
+        try:
+            repo_map = engine.repo_map(run) or ""
+        except Exception as exc:  # the map is a nice-to-have
+            run.log.emit("decision", text=f"repo map unavailable ({exc}) → skipping it")
+
+    prompt = _build_prompt(run.repo, files, languages, commands, baseline, repo_map)
+    notes = run.call("scout", "scout", SYSTEM, prompt)
+    run.save("01-codebase.md", notes)
+
+    info = CodebaseInfo(commands=commands, languages=languages, tests_available=tests_available,
+                        baseline_passed=passed, baseline_failed=failed, baseline_failing=failing,
+                        lint_available=lint_available, notes=notes)
+    run.save("codebase.json", info.to_json())
+    return info
