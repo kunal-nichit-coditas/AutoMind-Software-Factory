@@ -1,0 +1,164 @@
+import json
+
+from tests.v2.fake_engine import FakeEngine
+from tests.v2.fake_github import FakeGitHub
+from tests.v2.taskloop_helpers import (MUL_CODE, MUL_TEST, decisions, events, head, make_info, make_run,
+                                       make_task)
+from v2.repo import git
+from v2.settings import Settings
+from v2.taskloop import branch_name, build_instructions, run_task
+
+APPROVE = "Meets AC1.\nVERDICT: APPROVE"
+CHANGES = "calc.py: mul must reject strings.\nVERDICT: CHANGES_REQUESTED"
+GOOD_EDIT = {"calc.py": MUL_CODE, "test_mul.py": MUL_TEST}
+
+
+def saved_status(repo, task_id="T01"):
+    tasks = json.loads((repo / ".factory/tasks.json").read_text(encoding="utf-8"))
+    return next(t["status"] for t in tasks if t["id"] == task_id)
+
+
+def branches(repo):
+    return git(["branch", "--format=%(refname:short)"], repo).splitlines()
+
+
+def tree_is_clean(repo):
+    """Nothing changed outside `.factory/` (the factory's own notes may still be uncommitted)."""
+    status = git(["status", "--porcelain", "-uall", "--", ".", ":(exclude).factory"], repo)
+    return status == ""
+
+
+def test_branch_name():
+    assert branch_name(make_task(id="T03", title="Add a Mul() function!")) == "automind/task-03-add-a-mul-function"
+
+
+def test_build_instructions_has_everything_the_coder_needs():
+    text = build_instructions(make_task(), make_info(), "")
+    for part in ("Add a mul(a, b) function.", "AC1: mul(2, 3) == 6", "calc.py", "test_mul in test_mul.py",
+                 "snake_case functions", "Follow the existing style", "add or update tests", ".factory/"):
+        assert part in text, part
+    assert "Previous attempt" not in text
+    again = build_instructions(make_task(), make_info(), "tests failed: test_mul")
+    assert "Previous attempt" in again and "tests failed: test_mul" in again
+
+
+def test_build_instructions_for_no_test_task():
+    text = build_instructions(make_task(no_test=True), make_info(), "")
+    assert "add or update tests" not in text and "No test change is required" in text
+
+
+def test_happy_path_merges_and_marks_done(tmp_path):
+    run, repo, _ = make_run(tmp_path, {"review": [APPROVE]})
+    task = make_task()
+    github = FakeGitHub()
+    status = run_task(run, task, FakeEngine({"T01": [GOOD_EDIT]}), make_info(), run.integration_branch,
+                      github, tasks=[task])
+    assert status == "done" and task.status == "done" and saved_status(repo) == "done"
+    assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == run.integration_branch
+    assert "def mul" in (repo / "calc.py").read_text(encoding="utf-8")
+    log = git(["log", "--format=%s", run.integration_branch], repo)
+    assert "feat(T01): Add mul" in log
+    assert "automind/task-01-add-mul" not in branches(repo)
+    assert (repo / ".factory/reviews/T01-1.md").exists()
+    assert git(["ls-files", ".factory/reviews/T01-1.md"], repo)  # the factory's notes ship with the task
+    title, body = next((c[3], c[4]) for c in github.calls if c[0] == "open_pr")
+    assert title == "feat(T01): Add mul"
+    for part in ("Add a mul(a, b) function.", "AC1", "calc.py", "test_mul.py", "Gates", "APPROVE", "Meets AC1."):
+        assert part in body, part
+    pr = events(repo, "pr")[-1]
+    assert pr["id"] == "T01" and pr["merged"] and pr["url"].startswith("https://github.com/fake")
+    assert [e["status"] for e in events(repo, "task_finished")] == ["done"]
+    assert events(repo, "task_started")[0] == {**events(repo, "task_started")[0],
+                                               "id": "T01", "title": "Add mul", "attempt": 1}
+
+
+def test_local_merge_without_github(tmp_path):
+    run, repo, _ = make_run(tmp_path, {"review": [APPROVE]})
+    status = run_task(run, make_task(), FakeEngine({"T01": [GOOD_EDIT]}), make_info(),
+                      run.integration_branch, None)
+    assert status == "done"
+    assert events(repo, "pr")[-1]["mode"] == "local"
+
+
+def test_gate_fails_then_passes(tmp_path):
+    run, repo, _ = make_run(tmp_path, {"review": [APPROVE]})
+    engine = FakeEngine({"T01": [{"calc.py": MUL_CODE}, {"test_mul.py": MUL_TEST}]})
+    status = run_task(run, make_task(), engine, make_info(), run.integration_branch, None)
+    assert status == "done"
+    assert [e["attempt"] for e in events(repo, "task_started")] == [1, 2]
+    assert [e["ok"] for e in events(repo, "gate_result")] == [False, True]
+    assert "Previous attempt" in engine.calls[1][1] and "no test" in engine.calls[1][1]
+
+
+def test_existing_tests_are_frozen_in_fix_attempts(tmp_path):
+    run, repo, _ = make_run(tmp_path, {"review": [APPROVE]})
+    broken = {"calc.py": MUL_CODE.replace("a * b", "a + b"), "test_mul.py": MUL_TEST}
+    fix = {"calc.py": MUL_CODE, "test_calc.py": "def test_add():\n    assert True\n"}
+    status = run_task(run, make_task(), FakeEngine({"T01": [broken, fix]}), make_info(),
+                      run.integration_branch, None)
+    assert status == "done"
+    assert "add(1, 2) == 3" in (repo / "test_calc.py").read_text(encoding="utf-8")
+    assert "frozen test file test_calc.py" in decisions(repo)
+
+
+def test_review_changes_then_rework_then_approve(tmp_path):
+    run, repo, reviewer = make_run(tmp_path, {"review": [CHANGES, APPROVE]})
+    rework = {"calc.py": MUL_CODE + "\n\ndef _checked(x):\n    return x\n"}
+    engine = FakeEngine({"T01": [GOOD_EDIT, rework]})
+    status = run_task(run, make_task(), engine, make_info(), run.integration_branch, None)
+    assert status == "done" and len(reviewer.calls) == 2
+    assert "mul must reject strings" in engine.calls[1][1]
+    assert (repo / ".factory/reviews/T01-2.md").exists()
+    assert "_checked" in (repo / "calc.py").read_text(encoding="utf-8")
+
+
+def test_review_still_unhappy_after_reworks_merges_with_decision(tmp_path):
+    run, repo, _ = make_run(tmp_path, {"review": [CHANGES, CHANGES]})
+    rework = {"calc.py": MUL_CODE + "\n# reworked\n"}
+    status = run_task(run, make_task(), FakeEngine({"T01": [GOOD_EDIT, rework]}), make_info(),
+                      run.integration_branch, None)
+    assert status == "done"
+    assert "still requests changes" in decisions(repo)
+
+
+def test_failing_task_leaves_integration_branch_untouched(tmp_path):
+    settings = Settings()
+    settings.limits.task_attempts = 2
+    run, repo, reviewer = make_run(tmp_path, settings=settings)
+    before = head(repo, run.integration_branch)
+    task = make_task()
+    engine = FakeEngine({"T01": [{"calc.py": MUL_CODE}, {"calc.py": MUL_CODE + "# still no test\n"}]})
+    status = run_task(run, task, engine, make_info(), run.integration_branch, None, tasks=[task])
+    assert status == "failed" and task.status == "failed" and saved_status(repo) == "failed"
+    assert head(repo, run.integration_branch) == before
+    assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == run.integration_branch
+    assert "automind/task-01-add-mul" not in branches(repo)
+    assert tree_is_clean(repo)
+    assert "def mul" not in (repo / "calc.py").read_text(encoding="utf-8")
+    assert reviewer.calls == [] and len(engine.calls) == 2
+    assert events(repo, "task_finished")[-1]["status"] == "failed"
+    assert (repo / ".factory/events.jsonl").exists()  # the factory's own files survive the cleanup
+
+
+def test_engine_failure_counts_as_an_attempt(tmp_path):
+    settings = Settings()
+    settings.limits.task_attempts = 1
+    run, repo, _ = make_run(tmp_path, settings=settings)
+    status = run_task(run, make_task(), FakeEngine({}), make_info(), run.integration_branch, None)
+    assert status == "failed"
+    assert "engine" in decisions(repo)
+
+
+def test_two_tasks_in_a_row_build_on_each_other(tmp_path):
+    run, repo, _ = make_run(tmp_path, {"review": [APPROVE, APPROVE]})
+    first, second = make_task(), make_task(id="T02", title="Add div", files_to_edit=["calc.py", "test_div.py"])
+    div_code = MUL_CODE + "\n\ndef div(a, b):\n    return a / b\n"
+    div_test = "from calc import div\n\n\ndef test_div():\n    assert div(6, 3) == 2\n"
+    engine = FakeEngine({"T01": [GOOD_EDIT], "T02": [{"calc.py": div_code, "test_div.py": div_test}]})
+    tasks = [first, second]
+    for task in tasks:
+        assert run_task(run, task, engine, make_info(), run.integration_branch, None, tasks=tasks) == "done"
+    log = git(["log", "--format=%s", run.integration_branch], repo)
+    assert "feat(T01): Add mul" in log and "feat(T02): Add div" in log
+    assert (saved_status(repo, "T01"), saved_status(repo, "T02")) == ("done", "done")
+    assert tree_is_clean(repo)

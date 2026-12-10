@@ -163,6 +163,38 @@ def revert_paths(repo: Path, base: str, paths: list[str]) -> None:
                 target.unlink()
 
 
+def exclude_locally(repo: Path, patterns: list[str]) -> None:
+    """Add patterns to `.git/info/exclude` (this clone only, never committed)."""
+    exclude = Path(git(["rev-parse", "--git-path", "info/exclude"], repo))
+    exclude = exclude if exclude.is_absolute() else Path(repo) / exclude
+    text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+    missing = [p for p in patterns if p not in text.splitlines()]
+    if missing:
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        if text and not text.endswith("\n"):
+            text += "\n"
+        exclude.write_text(text + "\n".join(missing) + "\n", encoding="utf-8", newline="\n")
+
+
+def working_change(repo: Path, base: str, max_chars: int = 60000, skip: str = ".factory") -> tuple[list[str], str]:
+    """Stage the uncommitted work (never `.env`) and return (files, diff) against `base`, without `skip`."""
+    git(["add", "-A", "--", ".", *ENV_EXCLUDES], repo)
+    only = ["--", ".", f":(exclude){skip}"]
+    names = git(["-c", "core.quotepath=false", "diff", "--cached", "--name-only", base, *only], repo)
+    text = git(["diff", "--cached", base, *only], repo)
+    if len(text) > max_chars:
+        text = text[:max_chars] + "\n... [diff truncated]"
+    return [line for line in names.splitlines() if line], text
+
+
+def clean_worktree(repo: Path, keep: str = ".factory") -> None:
+    """Throw away every uncommitted change (like reset --hard + clean -fd) except under `keep`."""
+    others = ["--", ".", f":(exclude){keep}"]
+    git(["reset", "-q", "HEAD", *others], repo, check=False)  # unstage (may be a no-op)
+    git(["checkout", "HEAD", *others], repo)
+    git(["clean", "-fdq", *others], repo)
+
+
 # --- GitHub ----------------------------------------------------------------
 
 def _origin_url(repo: Path) -> str:
