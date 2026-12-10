@@ -1,0 +1,162 @@
+"""Tests for v2.commands: detection, running, and test-output parsing."""
+import json
+import sys
+import time
+
+import pytest
+
+from v2.commands import (CmdResult, detect_commands, failing_test_ids,
+                         parse_test_counts, run_cmd)
+
+PYTEST_OUT = """\
+FAILED tests/test_a.py::test_one - assert 1 == 2
+FAILED tests/test_b.py::TestX::test_two
+ERROR tests/test_c.py::test_three
+=========== 2 failed, 5 passed, 1 error in 0.42s ===========
+"""
+PYTEST_OK = "........\n8 passed in 0.10s\n"
+JEST_OUT = """\
+  ✕ adds numbers (5 ms)
+  ✓ subtracts
+Tests:       1 failed, 4 passed, 5 total
+"""
+VITEST_OUT = " Test Files  1 failed (1)\n      Tests  2 failed | 7 passed (9)\n"
+MOCHA_OUT = """\
+  5 passing (12ms)
+  2 failing
+
+  1) Suite A
+       does thing:
+     AssertionError: boom
+
+  2) Suite B
+       other thing:
+     Error: bad
+"""
+GO_PKG_OUT = "ok  \texample.com/a\t0.1s\nFAIL\texample.com/b\t0.2s\nok  \texample.com/c\t0.1s\nFAIL\n"
+GO_VERBOSE_OUT = """\
+=== RUN   TestA
+--- PASS: TestA (0.00s)
+=== RUN   TestB
+--- FAIL: TestB (0.00s)
+=== RUN   TestC
+--- PASS: TestC (0.00s)
+FAIL
+FAIL\texample.com/b\t0.2s
+"""
+MAVEN_OUT = """\
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.1 s - in A
+[ERROR] Tests run: 10, Failures: 2, Errors: 1, Skipped: 0
+"""
+CARGO_OUT = """\
+test a ... ok
+test b ... FAILED
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+"""
+
+
+@pytest.mark.parametrize("output,expected", [
+    (PYTEST_OUT, (5, 3)),
+    (PYTEST_OK, (8, 0)),
+    (JEST_OUT, (4, 1)),
+    (VITEST_OUT, (7, 2)),
+    (MOCHA_OUT, (5, 2)),
+    (GO_PKG_OUT, (2, 1)),
+    (GO_VERBOSE_OUT, (2, 1)),
+    (MAVEN_OUT, (7, 3)),
+    (CARGO_OUT, (4, 1)),
+    ("hello world", None),
+    ("", None),
+])
+def test_parse_test_counts(output, expected):
+    assert parse_test_counts(output) == expected
+
+
+def test_failing_test_ids():
+    assert failing_test_ids(PYTEST_OUT) == {
+        "tests/test_a.py::test_one", "tests/test_b.py::TestX::test_two",
+        "tests/test_c.py::test_three"}
+    assert failing_test_ids(JEST_OUT) == {"adds numbers"}
+    assert failing_test_ids(GO_VERBOSE_OUT) == {"TestB"}
+    assert failing_test_ids(MOCHA_OUT) == {"Suite A does thing:", "Suite B other thing:"}
+    assert failing_test_ids("nothing here") == set()
+
+
+def test_run_cmd_ok_and_failure(tmp_path):
+    py = f'"{sys.executable}"'
+    ok = run_cmd(f'{py} -c "print(42)"', tmp_path, 30)
+    assert ok.ok and ok.code == 0 and "42" in ok.output and not ok.timed_out
+    bad = run_cmd(f'{py} -c "import sys; sys.exit(3)"', tmp_path, 30)
+    assert not bad.ok and bad.code == 3
+
+
+def test_run_cmd_empty(tmp_path):
+    res = run_cmd("", tmp_path, 5)
+    assert res == CmdResult(ok=True, code=None, output="(no command)",
+                            seconds=res.seconds, timed_out=False)
+
+
+def test_run_cmd_keeps_output_tail(tmp_path):
+    cmd = f'"{sys.executable}" -c "print(\'x\' * 30000)"'
+    assert len(run_cmd(cmd, tmp_path, 30).output) <= 20000
+
+
+def test_run_cmd_timeout_kills(tmp_path):
+    start = time.time()
+    res = run_cmd(f'"{sys.executable}" -c "import time; time.sleep(30)"', tmp_path, 2)
+    assert res.timed_out and not res.ok
+    assert time.time() - start < 10
+
+
+def test_detect_package_json_with_lock(tmp_path):
+    (tmp_path / "package.json").write_text(json.dumps(
+        {"scripts": {"test": "jest", "lint": "eslint ."}}), encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text("{}", encoding="utf-8")
+    assert detect_commands(tmp_path) == {
+        "install": "npm ci", "test": "npm test", "lint": "npm run lint"}
+
+
+def test_detect_package_json_no_lock_and_default_stub(tmp_path):
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {
+        "test": 'echo "Error: no test specified" && exit 1'}}), encoding="utf-8")
+    assert detect_commands(tmp_path) == {
+        "install": "npm install", "test": "", "lint": ""}
+
+
+def test_detect_python(tmp_path):
+    (tmp_path / "pyproject.toml").write_text("[tool.ruff]\nline-length = 99\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    assert detect_commands(tmp_path) == {
+        "install": "python -m pip install -r requirements.txt",
+        "test": "python -m pytest -q", "lint": "python -m ruff check ."}
+
+
+def test_detect_python_editable_no_tests(tmp_path):
+    (tmp_path / "setup.py").write_text("", encoding="utf-8")
+    assert detect_commands(tmp_path) == {
+        "install": "python -m pip install -e .", "test": "", "lint": ""}
+
+
+def test_detect_go_and_others(tmp_path):
+    (tmp_path / "go.mod").write_text("module x\n", encoding="utf-8")
+    assert detect_commands(tmp_path) == {
+        "install": "go mod download", "test": "go test ./...", "lint": "go vet ./..."}
+    cargo = tmp_path / "c"
+    cargo.mkdir()
+    (cargo / "Cargo.toml").write_text("", encoding="utf-8")
+    assert detect_commands(cargo)["lint"] == "cargo clippy"
+    mvn = tmp_path / "m"
+    mvn.mkdir()
+    (mvn / "pom.xml").write_text("", encoding="utf-8")
+    assert detect_commands(mvn) == {"install": "", "test": "mvn -q test", "lint": ""}
+
+
+def test_detect_unknown_repo(tmp_path):
+    assert detect_commands(tmp_path) == {"install": "", "test": "", "lint": ""}
+
+
+def test_override_wins_per_key(tmp_path):
+    (tmp_path / "go.mod").write_text("module x\n", encoding="utf-8")
+    got = detect_commands(tmp_path, {"test": "make check", "lint": ""})
+    assert got == {"install": "go mod download", "test": "make check", "lint": "go vet ./..."}
