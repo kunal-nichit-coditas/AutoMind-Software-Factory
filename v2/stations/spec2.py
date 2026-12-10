@@ -30,7 +30,8 @@ def make_spec(run: RunV2, problem: str, info: CodebaseInfo, feedback: str | None
     prompt = (f"Problem statement:\n{problem}\n\nCodebase notes:\n{notes[:NOTES_CHARS]}\n\n"
               f"Detected commands:\n{commands}\n")
     if feedback:
-        previous = (run.factory_dir / "02-spec.md").read_text(encoding="utf-8")
+        spec_path = run.factory_dir / "02-spec.md"
+        previous = spec_path.read_text(encoding="utf-8") if spec_path.exists() else ""
         prompt += (f"\nPrevious spec:\n{previous}\n\nFeedback from the human:\n{feedback}\n"
                    "\nRevise the spec to address the feedback. Reply with the full updated spec.")
     spec = run.call("planner", "spec", SYSTEM, prompt)

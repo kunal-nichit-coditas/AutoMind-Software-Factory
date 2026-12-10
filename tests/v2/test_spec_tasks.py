@@ -102,3 +102,42 @@ def test_save_load_roundtrip(tmp_path):
     run, llm, repo = make_run(tmp_path, {})
     save_tasks(run, [Task("T01", "t", "g", [], [], ["AC1"], "x")])
     assert load_tasks(run)[0].status == "pending"
+
+
+def test_dot_paths_dropped_and_case_insensitive(tmp_path):
+    bad = task_json(files_to_edit=[".", "./", ".Factory/x", ".GIT/y", "calc.py"])
+    run, llm, repo = make_run(tmp_path, {"plan": [json.dumps([bad])]})
+    assert make_tasks(run, SPEC, info())[0].files_to_edit == ["calc.py"]
+
+
+def test_depends_on_validation(tmp_path):
+    items = [task_json(id="a", depends_on=["b", "a", "zzz"]), task_json(id="b", depends_on=["a"]),
+             task_json(id="c", depends_on="b")]
+    run, llm, repo = make_run(tmp_path, {"plan": [json.dumps(items)]})
+    tasks = make_tasks(run, SPEC, info())
+    assert [t.depends_on for t in tasks] == [[], ["T01"], []]
+    assert any("dropped dependency" in e.get("text", "") for e in events(repo))
+
+
+def test_wrapper_and_single_object(tmp_path):
+    run, llm, repo = make_run(tmp_path, {"plan": [json.dumps({"tasks": [task_json()]})]})
+    assert len(make_tasks(run, SPEC, info())) == 1
+    run, llm, repo = make_run(tmp_path / "b", {"plan": [json.dumps(task_json())]})
+    assert make_tasks(run, SPEC, info())[0].files_to_edit == ["calc.py"]
+
+
+def test_duplicate_ids_and_malformed_goes_to_repair(tmp_path):
+    items = [task_json(id="x"), task_json(id="x", depends_on=["x"])]
+    run, llm, repo = make_run(tmp_path, {"plan": [json.dumps(items)]})
+    assert make_tasks(run, SPEC, info())[1].depends_on == ["T01"]
+    run, llm, repo = make_run(tmp_path / "c", {"plan": ['[{"title": "t", "files_to_edit": 5}, 3]', "x"]})
+    assert make_tasks(run, SPEC, info())[0].id == "T01" and len(llm.calls) == 2
+
+
+def test_fallback_status_and_spec_feedback_without_spec(tmp_path):
+    run, llm, repo = make_run(tmp_path, {"plan": ["a", "b"], "spec": [SPEC]})
+    make_tasks(run, SPEC, info())
+    done = [e for e in events(repo) if e["type"] == "station_finished" and e["station"] == "plan"]
+    assert done[-1]["status"] == "fallback"
+    run.asks["planner"] = llm
+    assert make_spec(run, "p", info(), feedback="fix") == SPEC
