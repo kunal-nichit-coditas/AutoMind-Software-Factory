@@ -88,3 +88,35 @@ def test_scout_override_command_unparsable_output(tmp_path):
     info = scout(run)
     assert info.commands["test"].startswith("python -c")
     assert not info.tests_available  # exit 1 and no parsable counts
+
+
+def test_scout_prompt_keeps_key_sections_on_huge_repo(tmp_path):
+    from tests.v2.fixtures import _commit_repo
+    files = {f"pkg{i % 30}/sub/module_number_{i}.py": "x = 1\n" for i in range(3000)}
+    files["README.md"] = "# Big\n"
+    repo = _commit_repo(tmp_path / "big", files)
+    run, llm = make_run(repo)
+    scout(run)
+    prompt = llm.calls[0][1]
+    assert "## Baseline" in prompt and "## Detected commands" in prompt
+    assert prompt.index("## Detected commands") < prompt.index("## File tree")
+    assert "files; per top-level directory" in prompt
+    assert len(prompt) <= 24_000
+
+
+def test_scout_install_failure_still_runs_tests(tmp_path):
+    repo = make_python_repo(tmp_path)
+    settings = Settings()
+    settings.commands["install"] = "python -c \"raise SystemExit(3)\""
+    run, _ = make_run(repo, settings)
+    info = scout(run)
+    assert info.tests_available and info.baseline_passed == 2
+    assert any("install failed" in e.get("text", "") for e in events(repo))
+
+
+def test_scout_missing_lint_tool_is_not_available(tmp_path):
+    repo = make_python_repo(tmp_path)
+    settings = Settings()
+    settings.commands["lint"] = "definitely-not-a-real-linter-xyz"
+    run, _ = make_run(repo, settings)
+    assert not scout(run).lint_available

@@ -20,9 +20,14 @@ MAX_TEST_FILES = 50
 MAX_MANIFESTS = 4
 MANIFEST_LINES = 60
 README_LINES = 80
-README_PROMPT_LINES = 40
+PROMPT_CHARS = 24_000  # free models have small contexts; each section has its own budget below
+TREE_CHARS = 6000
+MANIFEST_CHARS = 6000
+MANIFEST_LINE_CHARS = 300
+README_CHARS = 3000
+TEST_FILES_CHARS = 2000
 REPO_MAP_CHARS = 6000
-PROMPT_CHARS = 24_000  # free models have small contexts
+LANGUAGES_SHOWN = 15
 
 MANIFEST_NAMES = ("package.json", "pyproject.toml", "setup.py", "go.mod", "pom.xml", "Cargo.toml", "Makefile")
 MANIFEST_PATTERNS = (re.compile(r"requirements.*\.txt$"), re.compile(r"build\.gradle.*$"),
@@ -69,12 +74,20 @@ def _list_files(repo: Path) -> list[str]:
 
 
 def _tree_text(files: list[str]) -> str:
-    """The file list, or (for big repos) the first paths plus file counts per top directory."""
-    if len(files) <= MAX_TREE_PATHS:
-        return "\n".join(files)
+    """The file list, or (when it would not fit the budget) file counts per top directory."""
+    full = "\n".join(files)
+    if len(full) <= TREE_CHARS and len(files) <= MAX_TREE_PATHS:
+        return full
     per_dir = Counter(f.split("/")[0] if "/" in f else "(root)" for f in files)
     counts = "\n".join(f"{name}: {n} files" for name, n in per_dir.most_common())
-    return "\n".join(files[:MAX_TREE_PATHS]) + f"\n... {len(files) - MAX_TREE_PATHS} more paths\n\nFiles per directory:\n{counts}"
+    return _clip(f"{len(files)} files; per top-level directory:\n{counts}", TREE_CHARS)
+
+
+def _clip(text: str, limit: int) -> str:
+    """Cut text to `limit` chars, marking the cut."""
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "\n... (truncated)"
 
 
 def _language_counts(files: list[str]) -> dict[str, int]:
@@ -131,9 +144,10 @@ def _run_baseline(run: RunV2, commands: dict) -> tuple[bool, int, int, set[str],
     lint_available = False
     if commands.get("lint"):
         res = run_cmd(commands["lint"], run.repo, t.lint_s)
-        lint_available = not res.timed_out and res.code is not None
+        missing = res.code in (127, 9009) or re.search(r"not recognized|not found", res.output, re.I)
+        lint_available = not res.timed_out and res.code is not None and not missing
         run.log.emit("decision", text=f"lint: {'clean' if res.ok else 'has existing findings'}"
-                                      if lint_available else "lint timed out → skipping lint")
+                                      if lint_available else "lint unavailable (timed out or tool missing) → skipping lint")
     return tests_available, passed, failed, failing, lint_available, summary
 
 
@@ -141,17 +155,22 @@ def _run_baseline(run: RunV2, commands: dict) -> tuple[bool, int, int, set[str],
 
 def _build_prompt(repo: Path, files: list[str], languages: dict, commands: dict,
                   baseline: str, repo_map: str) -> str:
-    manifests = [f for f in files if _is_manifest(f)][:MAX_MANIFESTS]
+    manifests = sorted((f for f in files if _is_manifest(f)), key=lambda f: (f.count("/"), f))[:MAX_MANIFESTS]
     tests = [f for f in files if TEST_FILE.search(f)][:MAX_TEST_FILES]
+    manifest_text = "\n\n".join(
+        f"--- {m} ---\n" + "\n".join(line[:MANIFEST_LINE_CHARS] for line in _head(repo / m, MANIFEST_LINES).splitlines())
+        for m in manifests)
+    top_languages = list(languages.items())[:LANGUAGES_SHOWN]
+    # Most valuable first; every section is clipped on its own so none can crowd out another.
     parts = [
-        ("File tree", _tree_text(files)),
-        ("Languages (files per extension)", ", ".join(f"{k}: {v}" for k, v in languages.items())),
-        ("Manifests", "\n\n".join(f"--- {m} ---\n{_head(repo / m, MANIFEST_LINES)}" for m in manifests)),
-        ("README (head)", "\n".join(_readme(repo, files).splitlines()[:README_PROMPT_LINES])),
-        ("Test files", "\n".join(tests) or "(none found)"),
         ("Detected commands", "\n".join(f"{k}: {v or '(none)'}" for k, v in commands.items())),
         ("Baseline", baseline),
-        ("Repo map", repo_map[:REPO_MAP_CHARS] or "(not available)"),
+        ("Languages (files per extension)", ", ".join(f"{k}: {v}" for k, v in top_languages)),
+        ("File tree", _tree_text(files)),
+        ("Manifests", _clip(manifest_text, MANIFEST_CHARS)),
+        ("README (head)", _clip(_readme(repo, files), README_CHARS)),
+        ("Test files", _clip("\n".join(tests) or "(none found)", TEST_FILES_CHARS)),
+        ("Repo map", _clip(repo_map or "(not available)", REPO_MAP_CHARS)),
     ]
     sections = [f"## {title}\n{body}" for title, body in parts]
     return "\n\n".join(sections)[:PROMPT_CHARS]
