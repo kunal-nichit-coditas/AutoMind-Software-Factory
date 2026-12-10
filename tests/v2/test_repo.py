@@ -141,8 +141,40 @@ def test_integrate_pr_flow(work, tmp_path):
     out = r.integrate(work, "feat", "main", "Title", "Body", gh)
     assert out["mode"] == "pr" and out["merged"] and not out["pr_open"]
     assert out["pr_url"].endswith("/pull/1")
-    assert [c[0] for c in gh.calls] == ["available", "push", "open_pr", "merge_pr"]
+    assert gh.calls[1:4] == [("push", "main"), ("push", "feat"),
+                             ("open_pr", "feat", "main", "Title", "Body")]
+    assert gh.calls[-1][0] == "merge_pr"
     assert (work / "b.txt").exists() and r.current_branch(work) == "main"
+    remote_main = r.git(["rev-parse", "main"], tmp_path / "origin.git")
+    assert out["sha"] == remote_main == r.git(["rev-parse", "HEAD"], work)
+
+
+def test_integrate_falls_back_when_pr_path_raises(work):
+    class Broken(FakeGitHub):
+        def open_pr(self, *a, **k):
+            raise r.GitError("gh pr create failed: no base")
+
+    r.start_branch(work, "feat", "main")
+    (work / "b.txt").write_text("b\n", encoding="utf-8")
+    r.commit_all(work, "feat: b")
+    out = r.integrate(work, "feat", "main", "T", "B", Broken())
+    assert out["mode"] == "local-fallback" and "no base" in out["error"]
+    assert (work / "b.txt").exists()
+
+
+def test_commit_all_excludes_nested_env_files(work):
+    (work / "sub").mkdir()
+    for name in ["sub/.env", ".env.local", "sub/.env.prod", "sub/ok.txt"]:
+        (work / name).write_text("x\n", encoding="utf-8")
+    r.commit_all(work, "feat: x")
+    tracked = r.git(["ls-files"], work).splitlines()
+    assert "sub/ok.txt" in tracked
+    assert not [t for t in tracked if ".env" in t]
+
+
+def test_revert_paths_rejects_outside_repo(work):
+    with pytest.raises(r.GitError):
+        r.revert_paths(work, "main", ["../evil.txt"])
 
 
 def test_integrate_blocked_merge_keeps_pr_open_and_merges_locally(work):
@@ -184,7 +216,11 @@ def test_github_commands_use_body_file(work, monkeypatch):
     gh = r.GitHub()
     assert gh.open_pr(work, "feat", "main", "T", "BODY") == "https://github.com/o/n/pull/7"
     assert "--repo" in seen[0] and "o/n" in seen[0]
+    assert seen[0][seen[0].index("--head") + 1] == "feat"
+    assert seen[0][seen[0].index("--base") + 1] == "main"
+    assert not Path(seen[0][seen[0].index("--body-file") + 1]).exists()
     assert gh.merge_pr(work, "https://github.com/o/n/pull/7") is True
     gh.comment(work, "https://github.com/o/n/pull/7", "BODY")
     monkeypatch.setattr(r, "_run", lambda cmd, cwd, t: subprocess.CompletedProcess(cmd, 1, "", "blocked"))
     assert gh.merge_pr(work, "u") is False
+    assert "blocked" in gh.last_error

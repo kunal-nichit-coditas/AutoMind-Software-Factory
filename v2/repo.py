@@ -10,11 +10,15 @@ import os
 import re
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 GIT_TIMEOUT = 120
 GH_TIMEOUT = 120
 CLONE_TIMEOUT = 600
+# Never stage secrets files, at any depth (.env, .env.local, sub/.env, ...).
+ENV_EXCLUDES = [":(exclude).env", ":(exclude).env.*",
+                ":(exclude,glob)**/.env", ":(exclude,glob)**/.env.*"]
 TRAILER = "Co-Authored-By: AutoMind Factory <automind@localhost>"
 FALLBACK_IDENTITY = ["-c", "user.name=AutoMind Factory", "-c", "user.email=automind@localhost"]
 
@@ -29,7 +33,7 @@ def _run(cmd: list[str], cwd: Path | None, timeout: int) -> subprocess.Completed
         return subprocess.run(
             cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=timeout, shell=False,
-            env=_env(),
+            stdin=subprocess.DEVNULL, env=_env(),
         )
     except subprocess.TimeoutExpired as exc:
         raise GitError(f"`{' '.join(cmd)}` timed out after {timeout}s") from exc
@@ -39,7 +43,7 @@ def _run(cmd: list[str], cwd: Path | None, timeout: int) -> subprocess.Completed
 
 def _env() -> dict[str, str]:
     """Environment that never waits for a terminal prompt."""
-    return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    return {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"}
 
 
 def _checked(cmd: list[str], cwd: Path | None, timeout: int, check: bool) -> str:
@@ -99,7 +103,7 @@ def start_branch(repo: Path, name: str, base: str) -> None:
 
 def commit_all(repo: Path, message: str) -> str | None:
     """Stage everything (never `.env`) and commit; None if there was nothing to commit."""
-    git(["add", "-A", "--", ".", ":(exclude).env"], repo)
+    git(["add", "-A", "--", ".", *ENV_EXCLUDES], repo)
     if not git(["diff", "--cached", "--name-only"], repo):
         return None
     if TRAILER not in message:
@@ -111,7 +115,7 @@ def commit_all(repo: Path, message: str) -> str | None:
 
 def changed_files(repo: Path, base: str) -> list[str]:
     """Files changed on HEAD since it diverged from `base`."""
-    out = git(["diff", "--name-only", f"{base}...HEAD"], repo)
+    out = git(["-c", "core.quotepath=false", "diff", "--name-only", f"{base}...HEAD"], repo)
     return [line for line in out.splitlines() if line]
 
 
@@ -144,6 +148,10 @@ def revert_paths(repo: Path, base: str, paths: list[str]) -> None:
 
     Changes are left in the working tree and index; the caller commits.
     """
+    root = Path(repo).resolve()
+    for path in paths:
+        if not (root / path).resolve().is_relative_to(root):
+            raise GitError(f"refusing to revert path outside the repo: {path}")
     for path in paths:
         in_base = _run(["git", "cat-file", "-e", f"{base}:{path}"], repo, GIT_TIMEOUT).returncode == 0
         if in_base:
@@ -170,6 +178,8 @@ def _slug(repo: Path) -> str:
 class GitHub:
     """Thin wrapper over the `gh` CLI for the PR trail."""
 
+    last_error = ""
+
     def available(self, repo: Path) -> bool:
         """True when origin is on github.com and `gh` is authenticated."""
         try:
@@ -184,7 +194,7 @@ class GitHub:
 
     def open_pr(self, repo: Path, head: str, base: str, title: str, body: str) -> str:
         """Open a PR on origin and return its URL."""
-        with _body_file(body) as body_path:
+        with body_file(body) as body_path:
             out = self._gh(repo, ["pr", "create", "--head", head, "--base", base,
                                   "--title", title, "--body-file", body_path])
         return out.splitlines()[-1].strip()
@@ -193,12 +203,14 @@ class GitHub:
         """Merge the PR; False if GitHub blocks it (checks, reviews, conflicts)."""
         try:
             self._gh(repo, ["pr", "merge", url, "--merge"], with_repo=False)
+            self.last_error = ""
             return True
-        except GitError:
+        except GitError as exc:
+            self.last_error = str(exc)  # why it was blocked, for the caller's decision log
             return False
 
     def comment(self, repo: Path, url: str, body: str) -> None:
-        with _body_file(body) as body_path:
+        with body_file(body) as body_path:
             self._gh(repo, ["pr", "comment", url, "--body-file", body_path], with_repo=False)
 
     def _gh(self, repo: Path, args: list[str], with_repo: bool = True) -> str:
@@ -207,38 +219,43 @@ class GitHub:
         return _checked(["gh", *args, *extra], Path(repo), GH_TIMEOUT, True)
 
 
-class _body_file:
-    """Context manager: write text to a temp file, yield its path, delete it."""
-
-    def __init__(self, text: str):
-        self._text = text
-
-    def __enter__(self) -> str:
-        handle = tempfile.NamedTemporaryFile("w", suffix=".md", delete=False,
-                                             encoding="utf-8", newline="\n")
-        handle.write(self._text)
+@contextmanager
+def body_file(text: str):
+    """Write text to a temp file, yield its path, delete it afterwards."""
+    handle = tempfile.NamedTemporaryFile("w", suffix=".md", delete=False,
+                                         encoding="utf-8", newline="\n")
+    try:
+        handle.write(text)
         handle.close()
-        self._path = handle.name
-        return self._path
-
-    def __exit__(self, *exc) -> None:
-        Path(self._path).unlink(missing_ok=True)
+        yield handle.name
+    finally:
+        handle.close()
+        Path(handle.name).unlink(missing_ok=True)
 
 
 def integrate(repo: Path, branch: str, into: str, title: str, body: str,
               github: GitHub | None) -> dict:
     """Bring `branch` into `into`: via a PR when GitHub is usable, else a local merge.
 
-    Returns {mode, pr_url, merged, sha, pr_open}. If the PR cannot be merged it
-    stays open and we merge locally so the run can continue (pr_open=True).
+    Returns {mode, pr_url, merged, sha, pr_open[, error]}. If the PR cannot be merged it
+    stays open and we merge locally (pr_open=True); if any gh/push step fails we merge
+    locally with mode 'local-fallback' so the run continues.
     """
     if github is None or not github.available(repo):
         sha = merge_local(repo, branch, into, title)
         return {"mode": "local", "pr_url": None, "merged": True, "sha": sha, "pr_open": False}
 
-    github.push(repo, branch)
-    pr_url = github.open_pr(repo, branch, into, title, body)
-    if github.merge_pr(repo, pr_url):
+    try:
+        github.push(repo, into)  # the PR base must exist on origin
+        github.push(repo, branch)
+        pr_url = github.open_pr(repo, branch, into, title, body)
+        merged = github.merge_pr(repo, pr_url)
+    except GitError as exc:
+        sha = merge_local(repo, branch, into, title)
+        return {"mode": "local-fallback", "pr_url": None, "merged": True, "sha": sha,
+                "pr_open": False, "error": str(exc)[-300:]}
+
+    if merged:
         git(["checkout", into], repo)
         if _origin_url(repo):
             git(["pull", "--ff-only", "origin", into], repo)
@@ -246,4 +263,5 @@ def integrate(repo: Path, branch: str, into: str, title: str, body: str,
         return {"mode": "pr", "pr_url": pr_url, "merged": True, "sha": sha, "pr_open": False}
 
     sha = merge_local(repo, branch, into, title)
-    return {"mode": "pr", "pr_url": pr_url, "merged": False, "sha": sha, "pr_open": True}
+    return {"mode": "pr", "pr_url": pr_url, "merged": False, "sha": sha, "pr_open": True,
+            "error": getattr(github, "last_error", "")[-300:]}
