@@ -132,3 +132,72 @@ def test_lint_is_not_a_blocker_when_baseline_lint_failed(tmp_path):
     result = run_gates(run, make_task(), info, base)
     assert result.ok and not result.lint_ok
     assert "baseline lint already failing → lint is not a blocker" in decisions(repo)
+
+
+JEST_LIKE = 'python -c "print(\'Tests: 2 passed, 2 total\'); raise SystemExit(1)"'
+JEST_ONE_FAILED = 'python -c "print(\'Tests: 1 failed, 1 passed, 2 total\'); raise SystemExit(1)"'
+
+
+def test_test_runner_config_is_protected(tmp_path):
+    run, repo, _ = make_run(tmp_path)
+    base = head(repo)
+    write(repo, "calc.py", MUL_CODE)
+    write(repo, "test_mul.py", MUL_TEST)
+    write(repo, "conftest.py", "collect_ignore = ['test_calc.py']\n")
+    write(repo, "pytest.ini", "[pytest]\naddopts = -k nothing\n")
+    write(repo, "web/jest.config.js", "module.exports = {}\n")
+    result = run_gates(run, make_task(), make_info(), base)
+    assert sorted(result.protected_touched) == ["conftest.py", "pytest.ini", "web/jest.config.js"]
+    assert not (repo / "conftest.py").exists() and result.ok
+    assert not is_protected("conftest.py", make_task(files_to_edit=["conftest.py"]))
+
+
+def test_empty_or_deleted_test_files_do_not_count_as_test_changes(tmp_path):
+    run, repo, _ = make_run(tmp_path)
+    base = head(repo)
+    write(repo, "calc.py", MUL_CODE)
+    write(repo, "test_mul.py", "")
+    result = run_gates(run, make_task(), make_info(), base)
+    assert not result.ok and not result.test_touched
+
+
+def test_deleting_an_existing_test_file_fails(tmp_path):
+    run, repo, _ = make_run(tmp_path)
+    base = head(repo)
+    write(repo, "calc.py", MUL_CODE)
+    write(repo, "test_mul.py", MUL_TEST)
+    (repo / "test_calc.py").unlink()
+    result = run_gates(run, make_task(), make_info(baseline_passed=0), base)
+    assert not result.ok and "deleted existing test file(s): test_calc.py" in result.output
+
+
+def test_tests_that_disappear_fail_the_gate(tmp_path):
+    run, repo, _ = make_run(tmp_path)
+    base = head(repo)
+    write(repo, "calc.py", MUL_CODE)
+    write(repo, "test_mul.py", MUL_TEST)
+    result = run_gates(run, make_task(), make_info(baseline_passed=5), base)
+    assert not result.ok and not result.tests_ok
+    assert "tests disappeared (5 → 3)" in result.output
+
+
+def test_nonzero_exit_without_failures_fails(tmp_path):
+    """A jest suite that does not compile prints only passes but exits 1."""
+    run, repo, _ = make_run(tmp_path)
+    base = head(repo)
+    write(repo, "calc.py", MUL_CODE)
+    write(repo, "test_mul.py", MUL_TEST)
+    info = make_info(commands={"test": JEST_LIKE, "lint": ""})
+    result = run_gates(run, make_task(), info, base)
+    assert not result.ok and not result.tests_ok and "exit code 1" in result.output
+
+
+def test_unnamed_failures_cannot_be_matched_to_the_baseline(tmp_path):
+    run, repo, _ = make_run(tmp_path)
+    base = head(repo)
+    write(repo, "calc.py", MUL_CODE)
+    write(repo, "test_mul.py", MUL_TEST)
+    info = make_info(commands={"test": JEST_ONE_FAILED, "lint": ""}, baseline_passed=1, baseline_failed=1,
+                     baseline_failing={"old test"})
+    result = run_gates(run, make_task(), info, base)
+    assert not result.ok and "can't verify" in result.output

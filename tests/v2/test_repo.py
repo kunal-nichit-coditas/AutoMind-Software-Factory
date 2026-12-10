@@ -224,3 +224,15 @@ def test_github_commands_use_body_file(work, monkeypatch):
     monkeypatch.setattr(r, "_run", lambda cmd, cwd, t: subprocess.CompletedProcess(cmd, 1, "", "blocked"))
     assert gh.merge_pr(work, "u") is False
     assert "blocked" in gh.last_error
+
+
+def test_commit_all_with_gitignored_env_and_excluded_paths(work):
+    (work / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (work / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (work / ".env.local").write_text("SECRET=2\n", encoding="utf-8")
+    (work / "logs").mkdir()
+    (work / "logs/events.jsonl").write_text("{}\n", encoding="utf-8")
+    (work / "a.txt").write_text("two\n", encoding="utf-8")
+    assert r.commit_all(work, "feat: change", exclude=["logs/events.jsonl"])
+    committed = r.git(["show", "--name-only", "--format=", "HEAD"], work).splitlines()
+    assert sorted(committed) == [".gitignore", "a.txt"]

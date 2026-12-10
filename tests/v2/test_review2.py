@@ -30,3 +30,9 @@ def test_review_numbers_rounds_and_defaults_to_changes(tmp_path):
     assert verdict == "CHANGES_REQUESTED"
     assert (repo / ".factory/reviews/T01-2.md").exists()
     assert "no verdict" in decisions(repo)
+
+
+def test_review_prompt_carries_the_gate_summary(tmp_path):
+    run, _, reviewer = make_run(tmp_path, {"review": ["VERDICT: APPROVE"]})
+    review_task(run, make_task(), DIFF, make_info(), "lint ok; tests ok")
+    assert "## Gate results\nlint ok; tests ok" in reviewer.calls[0][1]

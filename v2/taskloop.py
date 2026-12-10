@@ -2,16 +2,18 @@
 
 For one task: branch from the integration branch → the code engine edits → deterministic
 gates (fix attempts feed the gate output back) → AI review (with a bounded rework) →
-commit → PR / merge into the integration branch. A task that cannot pass its gates is
-thrown away: its branch is deleted and the integration branch is left exactly as it was.
+commit → PR / merge into the integration branch. A task that cannot pass its gates, or
+crashes, is thrown away: its branch is deleted and the integration branch is left exactly
+as it was, so the run carries on with the next task.
 """
 from __future__ import annotations
 
 import re
-from pathlib import Path
 
 from v2.engine import CodeEngine
-from v2.repo import GitError, GitHub, clean_worktree, commit_all, git, integrate, start_branch, working_change
+from v2.engine import changed_files as engine_changed_files
+from v2.repo import (GitError, GitHub, clean_worktree, commit_all, exclude_locally, git, integrate, revert_paths,
+                     start_branch, tracked_files, working_change)
 from v2.runctx2 import RunV2
 from v2.stations.gates import GateResult, looks_like_test, run_gates
 from v2.stations.review2 import review_task
@@ -19,6 +21,8 @@ from v2.stations.scout import CodebaseInfo
 from v2.tasks import Task, save_tasks
 
 REVIEW_IN_PR_CHARS = 1500
+REWORK_ATTEMPTS = 2  # edit attempts allowed for one review rework round
+EVENT_LOG = ".factory/events.jsonl"
 
 
 # ------------------------------------------------------------------ what the coder is told
@@ -62,86 +66,109 @@ def branch_name(task: Task) -> str:
 
 # ------------------------------------------------------------------ the loop
 
+class TaskFailed(Exception):
+    """The task cannot be finished (gates keep failing, merge refused); the message says why."""
+
+
 def run_task(run: RunV2, task: Task, engine: CodeEngine, info: CodebaseInfo, integration: str,
              github: GitHub | None, tasks: list[Task] | None = None) -> str:
-    """Run one task end to end and return its final status: `done` or `failed`.
+    """Run one task end to end and return its final status: `done`, `failed` or `skipped`.
 
+    Never raises for a task-level problem: any failure or crash discards the task's work and
+    leaves the repo clean on the integration branch, so the run can go on with the next task.
     `tasks` is the full task list; when given, every status change is saved to tasks.json.
     """
-    limits = run.settings.limits
+    if run.deadline_passed():
+        run.log.emit("decision", text=f"{task.id}: deadline passed before the task started → skipped")
+        _set_status(run, task, tasks, "skipped")
+        run.log.emit("task_finished", id=task.id, status="skipped")
+        return "skipped"
 
-    # --- Phase 1: a fresh branch from the integration branch ---------------------------------
+    exclude_locally(run.repo, [EVENT_LOG])  # the event log stays out of task commits (Deliver adds it)
     branch = branch_name(task)
-    start_branch(run.repo, branch, integration)
-    base = git(["rev-parse", "HEAD"], run.repo)
-    _set_status(run, task, tasks, "running")
-
-    # --- Phase 2: code, then deterministic gates (fix attempts get the gate output) ------------
-    attempts = _Attempts(run, task, engine, info, base)
-    gate = attempts.code_until_green(feedback="")
-    if not gate.ok:
-        return _give_up(run, task, tasks, branch, integration, f"gates still failing after {attempts.count} attempt(s)")
-
-    # --- Phase 3: AI review, with at most `review_reworks` rework rounds ----------------------
-    files, diff = working_change(run.repo, base)
-    verdict, review = review_task(run, task, diff, info)
-    for rework in range(1, limits.review_reworks + 1):
-        if verdict == "APPROVE":
-            break
-        run.log.emit("decision", text=f"{task.id}: review requested changes → rework {rework}/{limits.review_reworks}")
-        gate = attempts.code_until_green(feedback=f"The reviewer requested changes:\n\n{review}")
-        if not gate.ok:
-            return _give_up(run, task, tasks, branch, integration, "gates failing after the review rework")
-        files, diff = working_change(run.repo, base)
-        verdict, review = review_task(run, task, diff, info)
-    if verdict != "APPROVE":
-        run.log.emit("decision", text=f"{task.id}: review still requests changes after {limits.review_reworks} "
-                                      "rework(s) → merging anyway (gates pass); the review is in the PR")
-
-    # --- Phase 4: commit (with the factory's notes) and integrate via PR or local merge -------
-    # Nothing may be logged between the commit and the merge: the event log is committed too.
-    title = f"feat({task.id}): {task.title}"
-    body = pr_body(task, files, gate, attempts.count, verdict, review)
     try:
-        commit_all(run.repo, title)
-        outcome = integrate(run.repo, branch, integration, title, body, github)
-    except GitError as exc:
-        return _give_up(run, task, tasks, branch, integration, f"could not merge: {str(exc)[-300:]}")
+        _set_status(run, task, tasks, "running")
+        outcome = _build_and_merge(run, task, engine, info, integration, github, branch)
+    except TaskFailed as exc:
+        return _give_up(run, task, tasks, branch, integration, str(exc))
+    except Exception as exc:  # a crash (model down, git error, bug) fails this task, not the run
+        return _give_up(run, task, tasks, branch, integration, f"crashed: {type(exc).__name__}: {exc}")
+
     run.log.emit("pr", id=task.id, mode=outcome["mode"], url=outcome["pr_url"], merged=outcome["merged"],
                  sha=outcome["sha"], pr_open=outcome["pr_open"])
     git(["branch", "-D", branch], run.repo, check=False)
-
-    # --- Phase 5: done --------------------------------------------------------------------------
     _set_status(run, task, tasks, "done")
     run.log.emit("task_finished", id=task.id, status="done")
     return "done"
 
 
+def _build_and_merge(run: RunV2, task: Task, engine: CodeEngine, info: CodebaseInfo, integration: str,
+                     github: GitHub | None, branch: str) -> dict:
+    """The happy path, phase by phase. Raises TaskFailed when the task cannot pass; returns integrate()'s outcome."""
+    limits = run.settings.limits
+
+    # --- Phase 1: a fresh branch from the integration branch ---------------------------------
+    clean_worktree(run.repo)
+    start_branch(run.repo, branch, integration)
+    base = git(["rev-parse", "HEAD"], run.repo)
+
+    # --- Phase 2: code, then deterministic gates (fix attempts get the gate output) ------------
+    attempts = _Attempts(run, task, engine, info, base)
+    gate = attempts.code_until_green(feedback="", max_attempts=limits.task_attempts)
+    if not gate.ok:
+        raise TaskFailed(f"gates still failing after {attempts.count} attempt(s)")
+
+    # --- Phase 3: AI review, with at most `review_reworks` rework rounds ----------------------
+    files, diff = working_change(run.repo, base)
+    verdict, review = review_task(run, task, diff, info, gate.summary)
+    for rework in range(1, limits.review_reworks + 1):
+        if verdict == "APPROVE":
+            break
+        run.log.emit("decision", text=f"{task.id}: review requested changes → rework {rework}/{limits.review_reworks}")
+        gate = attempts.code_until_green(feedback=f"The reviewer requested changes:\n\n{review}",
+                                         max_attempts=REWORK_ATTEMPTS)
+        if not gate.ok:
+            raise TaskFailed("gates failing after the review rework")
+        files, diff = working_change(run.repo, base)
+        verdict, review = review_task(run, task, diff, info, gate.summary)
+    if verdict != "APPROVE":
+        run.log.emit("decision", text=f"{task.id}: review still requests changes after {limits.review_reworks} "
+                                      "rework(s) → merging anyway (gates pass); the review is in the PR")
+
+    # --- Phase 4: commit (with the factory's notes, not the event log) and integrate ----------
+    title = f"feat({task.id}): {task.title}"
+    commit_all(run.repo, title, exclude=[EVENT_LOG])
+    body = pr_body(task, files, gate, attempts.count, verdict, review)
+    try:
+        return integrate(run.repo, branch, integration, title, body, github)
+    except GitError as exc:
+        raise TaskFailed(f"could not merge: {str(exc)[-300:]}") from exc
+
+
 class _Attempts:
-    """Edit → gates, up to `task_attempts` times per call; counts attempts across the whole task."""
+    """Edit → frozen-test check → gates, up to `max_attempts` times per call; counts attempts for the task."""
 
     def __init__(self, run: RunV2, task: Task, engine: CodeEngine, info: CodebaseInfo, base: str):
         self.run, self.task, self.engine, self.info, self.base = run, task, engine, info, base
         self.count = 0
 
-    def code_until_green(self, feedback: str) -> GateResult:
+    def code_until_green(self, feedback: str, max_attempts: int) -> GateResult:
         """`feedback` is the reason for this round (empty, or the review); gate output is added per fix."""
         run, task = self.run, self.task
         gate = GateResult(ok=False, output="no attempt was made")
         next_feedback = feedback
-        for fix_round in range(run.settings.limits.task_attempts):
+        for _ in range(max_attempts):
             if run.deadline_passed():
                 run.log.emit("decision", text=f"{task.id}: deadline passed → no more attempts")
                 break
             self.count += 1
             run.log.emit("task_started", id=task.id, title=task.title, attempt=self.count)
-            frozen = self._snapshot_tests() if fix_round > 0 else {}
 
             edit = self.engine.edit(run, task, build_instructions(task, self.info, next_feedback))
             if not edit.ok:
                 run.log.emit("decision", text=f"{task.id}: code engine failed on attempt {self.count} "
                                               f"({edit.log.strip()[-200:]}) → checking what it left anyway")
-            self._restore_frozen(frozen)
+            self._restore_frozen_tests()
 
             gate = run_gates(run, task, self.info, self.base)
             if gate.ok:
@@ -149,30 +176,18 @@ class _Attempts:
             next_feedback = "\n\n".join(part for part in (feedback, "Gate failures:\n" + gate.output) if part)
         return gate
 
-    # Existing tests are frozen in fix attempts: the coder must fix the code, not the tests.
-
-    def _snapshot_tests(self) -> dict[str, bytes | None]:
-        """Contents of the test files that existed at the base commit (and are not listed for editing)."""
-        at_base = git(["-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", self.base], self.run.repo)
-        snapshot = {}
-        for path in at_base.splitlines():
-            if looks_like_test(path) and path not in self.task.files_to_edit:
-                file = Path(self.run.repo) / path
-                snapshot[path] = file.read_bytes() if file.exists() else None
-        return snapshot
-
-    def _restore_frozen(self, snapshot: dict[str, bytes | None]) -> None:
-        for path, before in snapshot.items():
-            file = Path(self.run.repo) / path
-            now = file.read_bytes() if file.exists() else None
-            if now == before:
-                continue
-            if before is None:
-                file.unlink()
-            else:
-                file.write_bytes(before)
-            self.run.log.emit("decision", text=f"{self.task.id}: frozen test file {path} was changed in a "
-                                               "fix attempt → change reverted")
+    def _restore_frozen_tests(self) -> None:
+        """Existing tests are frozen: test files that existed at the base commit and are not listed in
+        files_to_edit go back to their base version. The coder fixes the code, not the tests.
+        (Tests created during this task stay editable.)"""
+        at_base = set(tracked_files(self.run.repo, self.base))
+        touched = [p for p in engine_changed_files(self.run.repo)
+                   if p in at_base and looks_like_test(p) and p not in self.task.files_to_edit]
+        if touched:
+            revert_paths(self.run.repo, self.base, touched)
+        for path in touched:
+            self.run.log.emit("decision", text=f"{self.task.id}: frozen test file {path} was changed → "
+                                               "change reverted (existing tests are frozen)")
 
 
 # ------------------------------------------------------------------ helpers
@@ -202,6 +217,8 @@ def _give_up(run: RunV2, task: Task, tasks: list[Task] | None, branch: str, inte
     """Throw the task's work away: clean tree, back on the integration branch, task branch deleted."""
     run.log.emit("decision", text=f"{task.id}: {reason} → task failed; discarding branch {branch}")
     git(["merge", "--abort"], run.repo, check=False)
+    if git(["rev-parse", "HEAD"], run.repo) != git(["rev-parse", integration], run.repo):
+        git(["reset", "-q", "--mixed", integration], run.repo)  # undo a task commit, keep files for the clean-up
     clean_worktree(run.repo)  # like reset --hard + clean -fd, but keeps .factory/ (the run's own record)
     git(["checkout", integration], run.repo)
     git(["branch", "-D", branch], run.repo, check=False)

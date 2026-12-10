@@ -4,7 +4,8 @@ from tests.v2.fake_engine import FakeEngine
 from tests.v2.fake_github import FakeGitHub
 from tests.v2.taskloop_helpers import (MUL_CODE, MUL_TEST, decisions, events, head, make_info, make_run,
                                        make_task)
-from v2.repo import git
+from v2 import taskloop
+from v2.repo import GitError, git
 from v2.settings import Settings
 from v2.taskloop import branch_name, build_instructions, run_task
 
@@ -90,15 +91,23 @@ def test_gate_fails_then_passes(tmp_path):
     assert "Previous attempt" in engine.calls[1][1] and "no test" in engine.calls[1][1]
 
 
-def test_existing_tests_are_frozen_in_fix_attempts(tmp_path):
+def test_existing_tests_are_frozen_in_every_attempt(tmp_path):
     run, repo, _ = make_run(tmp_path, {"review": [APPROVE]})
-    broken = {"calc.py": MUL_CODE.replace("a * b", "a + b"), "test_mul.py": MUL_TEST}
-    fix = {"calc.py": MUL_CODE, "test_calc.py": "def test_add():\n    assert True\n"}
-    status = run_task(run, make_task(), FakeEngine({"T01": [broken, fix]}), make_info(),
+    weakened = {**GOOD_EDIT, "test_calc.py": "def test_add():\n    assert True\n"}
+    status = run_task(run, make_task(), FakeEngine({"T01": [weakened]}), make_info(),
                       run.integration_branch, None)
     assert status == "done"
     assert "add(1, 2) == 3" in (repo / "test_calc.py").read_text(encoding="utf-8")
     assert "frozen test file test_calc.py" in decisions(repo)
+
+
+def test_tests_created_by_the_task_stay_editable(tmp_path):
+    run, repo, _ = make_run(tmp_path, {"review": [APPROVE]})
+    broken = {"calc.py": MUL_CODE, "test_mul.py": MUL_TEST.replace("== 6", "== 7")}
+    status = run_task(run, make_task(), FakeEngine({"T01": [broken, {"test_mul.py": MUL_TEST}]}), make_info(),
+                      run.integration_branch, None)
+    assert status == "done"
+    assert "== 6" in (repo / "test_mul.py").read_text(encoding="utf-8")
 
 
 def test_review_changes_then_rework_then_approve(tmp_path):
@@ -162,3 +171,57 @@ def test_two_tasks_in_a_row_build_on_each_other(tmp_path):
     assert "feat(T01): Add mul" in log and "feat(T02): Add div" in log
     assert (saved_status(repo, "T01"), saved_status(repo, "T02")) == ("done", "done")
     assert tree_is_clean(repo)
+
+
+def test_event_log_is_never_committed_with_a_task(tmp_path):
+    run, repo, _ = make_run(tmp_path, {"review": [APPROVE]})
+    run_task(run, make_task(), FakeEngine({"T01": [GOOD_EDIT]}), make_info(), run.integration_branch, None)
+    assert git(["ls-files", ".factory/events.jsonl"], repo) == ""
+    assert git(["ls-files", ".factory/tasks.md", ".factory/reviews"], repo)  # other notes are committed
+
+
+def test_crash_during_review_fails_the_task_cleanly(tmp_path):
+    run, repo, _ = make_run(tmp_path, {})  # the reviewer has no reply → FakeLLM raises
+    before = head(repo, run.integration_branch)
+    task = make_task()
+    status = run_task(run, task, FakeEngine({"T01": [GOOD_EDIT]}), make_info(), run.integration_branch, None,
+                      tasks=[task])
+    assert status == "failed" and saved_status(repo) == "failed"
+    assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == run.integration_branch
+    assert head(repo, run.integration_branch) == before and tree_is_clean(repo)
+    assert "crashed: AssertionError" in decisions(repo)
+
+
+def test_merge_failure_after_commit_returns_to_integration(tmp_path, monkeypatch):
+    run, repo, _ = make_run(tmp_path, {"review": [APPROVE]})
+    before = head(repo, run.integration_branch)
+
+    def refuse(*args, **kwargs):
+        raise GitError("merge refused")
+    monkeypatch.setattr(taskloop, "integrate", refuse)
+    status = run_task(run, make_task(), FakeEngine({"T01": [GOOD_EDIT]}), make_info(), run.integration_branch, None)
+    assert status == "failed"
+    assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == run.integration_branch
+    assert head(repo, run.integration_branch) == before and tree_is_clean(repo)
+    assert "automind/task-01-add-mul" not in branches(repo)
+    assert "could not merge: merge refused" in decisions(repo)
+    assert [e["id"] for e in events(repo, "task_started")] == ["T01"]  # the task's events survived
+
+
+def test_deadline_before_the_task_skips_it(tmp_path):
+    settings = Settings()
+    settings.limits.deadline_minutes = 0
+    run, repo, _ = make_run(tmp_path, settings=settings)
+    task = make_task()
+    engine = FakeEngine({"T01": [GOOD_EDIT]})
+    status = run_task(run, task, engine, make_info(), run.integration_branch, None, tasks=[task])
+    assert status == "skipped" and saved_status(repo) == "skipped" and engine.calls == []
+    assert "deadline passed" in decisions(repo)
+
+
+def test_review_rework_gets_two_attempts(tmp_path):
+    run, repo, _ = make_run(tmp_path, {"review": [CHANGES]})
+    no_test_change = {"calc.py": MUL_CODE + "\n# rework\n", "test_mul.py": ""}
+    engine = FakeEngine({"T01": [GOOD_EDIT, no_test_change, no_test_change, no_test_change]})
+    status = run_task(run, make_task(), engine, make_info(), run.integration_branch, None)
+    assert status == "failed" and len(engine.calls) == 1 + 2

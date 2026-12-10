@@ -17,8 +17,7 @@ GIT_TIMEOUT = 120
 GH_TIMEOUT = 120
 CLONE_TIMEOUT = 600
 # Never stage secrets files, at any depth (.env, .env.local, sub/.env, ...).
-ENV_EXCLUDES = [":(exclude).env", ":(exclude).env.*",
-                ":(exclude,glob)**/.env", ":(exclude,glob)**/.env.*"]
+NEVER_STAGED = [".env", ".env.*", ":(glob)**/.env", ":(glob)**/.env.*"]
 TRAILER = "Co-Authored-By: AutoMind Factory <automind@localhost>"
 FALLBACK_IDENTITY = ["-c", "user.name=AutoMind Factory", "-c", "user.email=automind@localhost"]
 
@@ -101,9 +100,9 @@ def start_branch(repo: Path, name: str, base: str) -> None:
     git(["checkout", "-B", name, base], repo)
 
 
-def commit_all(repo: Path, message: str) -> str | None:
-    """Stage everything (never `.env`) and commit; None if there was nothing to commit."""
-    git(["add", "-A", "--", ".", *ENV_EXCLUDES], repo)
+def commit_all(repo: Path, message: str, exclude: list[str] | None = None) -> str | None:
+    """Stage everything (never `.env`, nor the `exclude` paths) and commit; None if there was nothing to commit."""
+    _stage(repo, exclude)
     if not git(["diff", "--cached", "--name-only"], repo):
         return None
     if TRAILER not in message:
@@ -111,6 +110,22 @@ def commit_all(repo: Path, message: str) -> str | None:
     identity = [] if git(["config", "user.email"], repo, check=False) else FALLBACK_IDENTITY
     git([*identity, "commit", "-m", message], repo)
     return git(["rev-parse", "HEAD"], repo)
+
+
+def tracked_files(repo: Path, ref: str) -> list[str]:
+    """Every file path in commit `ref`."""
+    out = git(["-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", ref], repo)
+    return [line for line in out.splitlines() if line]
+
+
+def _stage(repo: Path, exclude: list[str] | None = None) -> None:
+    """Stage all changes, then unstage secrets files and `exclude`.
+
+    (Unstaging afterwards, rather than `:(exclude)` pathspecs on `git add`, because git
+    refuses an add whose exclude pathspec names a gitignored file, e.g. an ignored `.env`.)
+    """
+    git(["add", "-A", "--", "."], repo)
+    git(["reset", "-q", "--", *NEVER_STAGED, *(exclude or [])], repo)
 
 
 def changed_files(repo: Path, base: str) -> list[str]:
@@ -178,7 +193,7 @@ def exclude_locally(repo: Path, patterns: list[str]) -> None:
 
 def working_change(repo: Path, base: str, max_chars: int = 60000, skip: str = ".factory") -> tuple[list[str], str]:
     """Stage the uncommitted work (never `.env`) and return (files, diff) against `base`, without `skip`."""
-    git(["add", "-A", "--", ".", *ENV_EXCLUDES], repo)
+    _stage(repo)
     only = ["--", ".", f":(exclude){skip}"]
     names = git(["-c", "core.quotepath=false", "diff", "--cached", "--name-only", base, *only], repo)
     text = git(["diff", "--cached", base, *only], repo)

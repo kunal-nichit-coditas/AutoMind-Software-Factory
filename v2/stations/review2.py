@@ -10,7 +10,7 @@ DIFF_CHARS = 40_000
 
 SYSTEM = """You are the code reviewer of a software factory. You review ONE small task's change to an
 existing codebase. You get the task (goal, acceptance criteria, test expectation), the codebase's
-conventions and the diff. The diff already passed lint and the test suite.
+conventions, the results of the deterministic gates (lint, tests) and the diff.
 
 - Check each acceptance criterion listed for this task: is it met by the diff? Is it tested?
 - A defect is: a listed criterion not met, a bug or crash, a missing test the task asked for,
@@ -20,7 +20,7 @@ conventions and the diff. The diff already passed lint and the test suite.
 - The last line of your reply must be exactly `VERDICT: APPROVE` or `VERDICT: CHANGES_REQUESTED`."""
 
 
-def _prompt(task: Task, diff: str, info: CodebaseInfo) -> str:
+def _prompt(task: Task, diff: str, info: CodebaseInfo, gate_summary: str) -> str:
     acs = "\n".join(f"- {ac}" for ac in task.acs) or "- (none listed)"
     if len(diff) > DIFF_CHARS:
         diff = diff[:DIFF_CHARS] + "\n... [diff truncated]"
@@ -28,15 +28,16 @@ def _prompt(task: Task, diff: str, info: CodebaseInfo) -> str:
             f"## Acceptance criteria for this task\n{acs}\n\n"
             f"## Test expectation\n{'No test required for this task.' if task.no_test else task.test_expectation}\n\n"
             f"## Codebase conventions\n{info.conventions() or '(none recorded)'}\n\n"
+            f"## Gate results\n{gate_summary or '(not given)'}\n\n"
             f"## Diff\n```diff\n{diff}\n```\n")
 
 
-def review_task(run: RunV2, task: Task, diff: str, info: CodebaseInfo) -> tuple[str, str]:
+def review_task(run: RunV2, task: Task, diff: str, info: CodebaseInfo, gate_summary: str = "") -> tuple[str, str]:
     """Return (verdict, review text) and save it as `.factory/reviews/<task>-<n>.md`.
 
     A reply without a verdict line counts as CHANGES_REQUESTED.
     """
-    text = run.call("reviewer", "review", SYSTEM, _prompt(task, diff, info))
+    text = run.call("reviewer", "review", SYSTEM, _prompt(task, diff, info, gate_summary))
     verdict = parse_verdict(text)
     if verdict is None:
         verdict = "CHANGES_REQUESTED"
