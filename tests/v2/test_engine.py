@@ -1,0 +1,154 @@
+import json
+import os
+import shutil
+import sys
+
+import pytest
+
+from tests.v2.fake_engine import FakeEngine
+from tests.v2.fixtures import make_python_repo
+from v2 import engine as engine_mod
+from v2.commands import CmdResult
+from v2.engine import AiderEngine, changed_files
+from v2.runctx2 import RunV2
+from v2.settings import ModelRole, Settings
+from v2.tasks import Task
+
+REAL_KEY = "sk-real-secret-123"
+
+
+class StubProxy:
+    def url_for(self, role):
+        return f"http://127.0.0.1:9999/{role}/v1"
+
+
+def make_settings(edit_format="diff"):
+    return Settings(models={"coder": ModelRole("http://x", "glm-5", "CODER_API_KEY", edit_format)})
+
+
+def make_task(**kw):
+    base = dict(id="T1", title="t", goal="g", files_to_edit=["calc.py", "new/mod.py"],
+                files_to_read=["test_calc.py"], acs=["AC1"], test_expectation="")
+    base.update(kw)
+    return Task(**base)
+
+
+def make_run(repo, settings=None):
+    return RunV2.create(repo, settings or make_settings(), {}, echo=False, run_id="T")
+
+
+def events(repo):
+    lines = (repo / ".factory/events.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines]
+
+
+def test_aider_command_flags_and_files():
+    eng = AiderEngine(make_settings("whole"), StubProxy())
+    cmd = eng.aider_command(make_task(), "msg.md")
+    assert cmd[0] == "aider"
+    assert cmd[cmd.index("--model") + 1] == "openai/glm-5"
+    assert cmd[cmd.index("--edit-format") + 1] == "whole"
+    assert cmd[cmd.index("--message-file") + 1] == "msg.md"
+    for flag in ("--no-stream", "--no-auto-commits", "--yes-always", "--no-pretty", "--no-check-update",
+                 "--analytics-disable", "--no-show-model-warnings", "--no-gitignore", "--map-tokens"):
+        assert flag in cmd
+    pairs = list(zip(cmd, cmd[1:]))
+    assert ("--file", "calc.py") in pairs and ("--file", "new/mod.py") in pairs
+    assert ("--read", "test_calc.py") in pairs and ("--read", ".factory/01-codebase.md") in pairs
+
+
+def test_codebase_notes_skipped_when_missing(tmp_path):
+    eng = AiderEngine(make_settings(), StubProxy())
+    assert ".factory/01-codebase.md" not in eng.aider_command(make_task(), "m", tmp_path)
+
+
+def test_env_is_scrubbed(monkeypatch):
+    monkeypatch.setenv("CODER_API_KEY", REAL_KEY)
+    monkeypatch.setenv("GITHUB_TOKEN", REAL_KEY)
+    monkeypatch.setenv("my_Secret", REAL_KEY)
+    monkeypatch.setenv("HARMLESS", "ok")
+    eng = AiderEngine(make_settings(), StubProxy())
+    env = eng.aider_env()
+    assert env["OPENAI_API_BASE"] == "http://127.0.0.1:9999/coder/v1"
+    assert env["OPENAI_API_KEY"] == "via-proxy" and env["AIDER_ANALYTICS"] == "false"
+    assert env["HARMLESS"] == "ok"
+    assert REAL_KEY not in env.values()
+    assert not [k for k in env if k not in ("OPENAI_API_KEY",) and
+                any(w in k.upper() for w in ("KEY", "TOKEN", "SECRET"))]
+    assert REAL_KEY not in " ".join(eng.aider_command(make_task(), "m"))
+
+
+def test_missing_aider(tmp_path, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    repo = make_python_repo(tmp_path)
+    run = make_run(repo)
+    result = AiderEngine(make_settings(), StubProxy()).edit(run, make_task(), "do it")
+    assert not result.ok and result.log.startswith("aider not installed: run uv tool install")
+    assert any(e["type"] == "decision" and "aider not installed" in e["text"] for e in events(repo))
+
+
+def test_edit_runs_subprocess_and_saves_files(tmp_path, monkeypatch):
+    """A stand-in `aider` (python script) creates a file; checks message file, log and attempt counter."""
+    repo = make_python_repo(tmp_path)
+    run = make_run(repo)
+    seen = []
+
+    def fake_run_args(args, cwd, timeout, env):
+        seen.append((args, cwd, timeout, env))
+        (cwd / "created.py").write_text("x = 1\n", encoding="utf-8")
+        return CmdResult(True, 0, "aider output", 1.5, False)
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/aider")
+    monkeypatch.setattr(engine_mod, "run_args", fake_run_args)
+    eng = AiderEngine(make_settings(), StubProxy())
+    task = make_task(files_to_edit=["created.py"])
+    r1 = eng.edit(run, task, "instructions one")
+    eng.edit(run, task, "instructions two")
+    assert r1.ok and r1.changed_files == ["created.py"] and r1.log == "aider output"
+    args, cwd, timeout, _ = seen[0]
+    assert args[0] == "/bin/aider" and cwd == repo and timeout == 600
+    message = repo / ".factory/aider/T1-1-message.md"
+    assert message.read_text(encoding="utf-8") == "instructions one"
+    assert args[args.index("--message-file") + 1] == str(message)
+    assert (repo / ".factory/aider/T1-1.log").exists() and (repo / ".factory/aider/T1-2.log").exists()
+    assert (repo / ".factory/aider/T1-2-message.md").read_text(encoding="utf-8") == "instructions two"
+
+
+def test_repo_map_failure_raises(tmp_path, monkeypatch):
+    run = make_run(make_python_repo(tmp_path))
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/aider")
+    monkeypatch.setattr(engine_mod, "run_args",
+                        lambda *a: CmdResult(False, 1, "boom", 0.1, False))
+    with pytest.raises(RuntimeError):
+        AiderEngine(make_settings(), StubProxy()).repo_map(run)
+
+
+def test_changed_files_untracked_and_factory_excluded(tmp_path):
+    repo = make_python_repo(tmp_path)
+    run = make_run(repo)
+    (repo / "calc.py").write_text("changed\n", encoding="utf-8")
+    (repo / "ünï.py").write_text("x\n", encoding="utf-8")
+    run.save("note.md", "hidden")
+    assert sorted(changed_files(repo)) == ["calc.py", "ünï.py"]
+
+
+def test_fake_engine(tmp_path):
+    repo = make_python_repo(tmp_path)
+    run = make_run(repo)
+    fake = FakeEngine({"T1": [{"a/new.py": "x = 1\n"}, {"calc.py": None}]})
+    first = fake.edit(run, make_task(), "do A")
+    assert first.ok and "a/new.py" in first.changed_files
+    assert (repo / "a/new.py").read_text(encoding="utf-8") == "x = 1\n"
+    second = fake.edit(run, make_task(), "do B")
+    assert second.ok and not (repo / "calc.py").exists()
+    assert not fake.edit(run, make_task(), "do C").ok
+    assert fake.calls == [("T1", "do A"), ("T1", "do B"), ("T1", "do C")]
+    assert fake.repo_map(run) == "FAKE MAP"
+
+
+@pytest.mark.skipif(shutil.which("aider") is None or not os.environ.get("AUTOMIND_LIVE"),
+                    reason="needs aider and AUTOMIND_LIVE=1")
+def test_live_aider_runs(tmp_path):
+    from v2.commands import run_args
+    result = run_args([shutil.which("aider"), "--version"], tmp_path, 60, dict(os.environ))
+    assert result.ok and "aider" in result.output.lower()
