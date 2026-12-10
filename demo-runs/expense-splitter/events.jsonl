@@ -1,0 +1,24 @@
+{"request": "an expense splitter: enter who paid what, it prints who owes whom", "i": 0, "t": 1796839100.672053, "type": "run_started"}
+{"station": "spec", "attempt": 1, "i": 1, "t": 1796839100.6726587, "type": "station_started"}
+{"station": "spec", "file": "llm-calls/01-spec.md", "i": 2, "t": 1796839140.0817502, "type": "llm_call"}
+{"station": "spec", "status": "passed", "i": 3, "t": 1796839140.0827854, "type": "station_finished"}
+{"station": "plan", "attempt": 1, "i": 4, "t": 1796839140.0833805, "type": "station_started"}
+{"station": "plan", "file": "llm-calls/02-plan.md", "i": 5, "t": 1796839172.9269514, "type": "llm_call"}
+{"station": "plan", "status": "passed", "i": 6, "t": 1796839172.9318352, "type": "station_finished"}
+{"station": "code", "attempt": 1, "i": 7, "t": 1796839172.9322176, "type": "station_started"}
+{"station": "code", "file": "llm-calls/03-code.md", "i": 8, "t": 1796839255.8167434, "type": "llm_call"}
+{"station": "code", "written": ["main.py", "test_settlements.py"], "refused": [], "i": 9, "t": 1796839255.8214326, "type": "files_written"}
+{"station": "code", "status": "passed", "i": 10, "t": 1796839255.8218093, "type": "station_finished"}
+{"station": "test", "attempt": 1, "i": 11, "t": 1796839255.8221884, "type": "station_started"}
+{"attempt": 1, "ok": true, "passed": 7, "failed": 0, "file": "05-test-attempt-1.txt", "i": 12, "t": 1796839256.488339, "type": "tests_result"}
+{"station": "test", "status": "passed", "i": 13, "t": 1796839256.4887583, "type": "station_finished"}
+{"text": "tests passed → saved as last passing version", "i": 14, "t": 1796839256.4917355, "type": "decision"}
+{"station": "review", "attempt": 1, "i": 15, "t": 1796839256.492021, "type": "station_started"}
+{"station": "review", "file": "llm-calls/04-review.md", "i": 16, "t": 1796839283.9505622, "type": "llm_call"}
+{"station": "review", "status": "passed", "i": 17, "t": 1796839283.9523702, "type": "station_finished"}
+{"text": "reviewer approved → packaging", "i": 18, "t": 1796839283.9529853, "type": "decision"}
+{"station": "package", "attempt": 1, "i": 19, "t": 1796839283.9535358, "type": "station_started"}
+{"station": "package", "file": "llm-calls/05-package.md", "i": 20, "t": 1796839294.5176966, "type": "llm_call"}
+{"station": "package", "written": ["app/README.md", "dist/an-expense-splitter-enter-who-paid-what.zip"], "refused": [], "i": 21, "t": 1796839294.5248008, "type": "files_written"}
+{"station": "package", "status": "passed", "i": 22, "t": 1796839294.5251174, "type": "station_finished"}
+{"status": "DELIVERED", "i": 23, "t": 1796839294.525457, "type": "run_finished"}
