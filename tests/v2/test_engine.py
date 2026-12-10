@@ -54,6 +54,9 @@ def test_aider_command_flags_and_files():
         assert flag in cmd
     pairs = list(zip(cmd, cmd[1:]))
     assert ("--file", "calc.py") in pairs and ("--file", "new/mod.py") in pairs
+    for flag in ("--input-history-file", "--chat-history-file", "--llm-history-file", "--env-file",
+                 "--no-restore-chat-history", "--no-detect-urls", "--no-suggest-shell-commands"):
+        assert flag in cmd
     assert ("--read", "test_calc.py") in pairs and ("--read", ".factory/01-codebase.md") in pairs
 
 
@@ -88,7 +91,7 @@ def test_missing_aider(tmp_path, monkeypatch):
 
 
 def test_edit_runs_subprocess_and_saves_files(tmp_path, monkeypatch):
-    """A stand-in `aider` (python script) creates a file; checks message file, log and attempt counter."""
+    """With `run_args` stubbed: checks the message file, logs and the per-task attempt counter."""
     repo = make_python_repo(tmp_path)
     run = make_run(repo)
     seen = []
@@ -152,3 +155,33 @@ def test_live_aider_runs(tmp_path):
     from v2.commands import run_args
     result = run_args([shutil.which("aider"), "--version"], tmp_path, 60, dict(os.environ))
     assert result.ok and "aider" in result.output.lower()
+
+
+def test_changed_files_drops_aider_files(tmp_path):
+    repo = make_python_repo(tmp_path)
+    (repo / ".aider.chat.history.md").write_text("x", encoding="utf-8")
+    (repo / ".aider.tags.cache.v4").mkdir()
+    (repo / ".aider.tags.cache.v4/cache.db").write_text("x", encoding="utf-8")
+    (repo / "pkg").mkdir()
+    (repo / "pkg/.aider.input.history").write_text("x", encoding="utf-8")
+    (repo / "real.py").write_text("x", encoding="utf-8")
+    assert changed_files(repo) == ["real.py"]
+
+
+def test_edit_excludes_once_pins_proxy_and_cleans_up(tmp_path, monkeypatch):
+    repo = make_python_repo(tmp_path)
+    run = make_run(repo)
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/aider")
+    monkeypatch.setattr(engine_mod, "run_args", lambda *a: CmdResult(False, 1, "failed", 0.1, False))
+    eng = AiderEngine(make_settings(), StubProxy())
+    task = make_task(files_to_edit=["placeholder.py", "../escape.py"])
+    result = eng.edit(run, task, "x")
+    eng.edit(run, task, "x")
+    assert not result.ok
+    exclude = (repo / ".git/info/exclude").read_text(encoding="utf-8").splitlines()
+    assert exclude.count(".aider*") == 1
+    env_text = (repo / ".factory/aider/proxy.env").read_text(encoding="utf-8")
+    assert "OPENAI_API_BASE=http://127.0.0.1:9999/coder/v1" in env_text and "via-proxy" in env_text
+    assert not (repo / "placeholder.py").exists()  # empty placeholder removed after failure
+    assert not (tmp_path / "escape.py").exists()
+    assert any("outside the repo" in e.get("text", "") for e in events(repo))
