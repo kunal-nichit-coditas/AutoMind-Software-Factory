@@ -59,7 +59,14 @@ class CodebaseInfo:
     baseline_failed: int = 0
     baseline_failing: set[str] = field(default_factory=set)
     lint_available: bool = False
+    baseline_lint_ok: bool = True  # lint was clean before we started, so it must stay clean
     notes: str = ""
+
+    def conventions(self, limit: int = 3000) -> str:
+        """The `## Conventions` section of the notes (01-codebase.md), else the notes' head; at most `limit` chars."""
+        match = re.search(r"^##[ \t]*Conventions\b.*?(?=^##[ \t]|\Z)", self.notes or "", re.M | re.S)
+        text = match.group(0) if match else (self.notes or "")
+        return text.strip()[:limit].strip()
 
     def to_json(self) -> str:
         data = asdict(self)
@@ -116,8 +123,11 @@ def _readme(repo: Path, files: list[str]) -> str:
 
 # ------------------------------------------------------------ baseline
 
-def _run_baseline(run: RunV2, commands: dict) -> tuple[bool, int, int, set[str], bool, str]:
-    """Install, test and lint once. Returns (tests_available, passed, failed, failing, lint_ok, summary)."""
+def _run_baseline(run: RunV2, commands: dict) -> tuple[bool, int, int, set[str], bool, bool, str]:
+    """Install, test and lint once.
+
+    Returns (tests_available, passed, failed, failing, lint_available, lint_clean, summary).
+    """
     t = run.settings.timeouts
     if commands.get("install"):
         res = run_cmd(commands["install"], run.repo, t.install_s)
@@ -141,14 +151,15 @@ def _run_baseline(run: RunV2, commands: dict) -> tuple[bool, int, int, set[str],
             run.log.emit("decision", text=f"baseline: {summary} → continuing without tests")
     else:
         run.log.emit("decision", text="no test command found → continuing without tests")
-    lint_available = False
+    lint_available, lint_clean = False, True
     if commands.get("lint"):
         res = run_cmd(commands["lint"], run.repo, t.lint_s)
         missing = res.code in (127, 9009) or re.search(r"not recognized|not found", res.output, re.I)
         lint_available = not res.timed_out and res.code is not None and not missing
+        lint_clean = res.ok
         run.log.emit("decision", text=f"lint: {'clean' if res.ok else 'has existing findings'}"
                                       if lint_available else "lint unavailable (timed out or tool missing) → skipping lint")
-    return tests_available, passed, failed, failing, lint_available, summary
+    return tests_available, passed, failed, failing, lint_available, lint_clean, summary
 
 
 # ------------------------------------------------------------ prompt
@@ -188,7 +199,7 @@ def scout(run: RunV2, engine=None) -> CodebaseInfo:
         if commands.get(key):
             run.log.emit("decision", text=f"detected {key} command: {commands[key]}")
 
-    tests_available, passed, failed, failing, lint_available, baseline = _run_baseline(run, commands)
+    tests_available, passed, failed, failing, lint_available, lint_clean, baseline = _run_baseline(run, commands)
 
     repo_map = ""
     if engine is not None:
@@ -203,6 +214,6 @@ def scout(run: RunV2, engine=None) -> CodebaseInfo:
 
     info = CodebaseInfo(commands=commands, languages=languages, tests_available=tests_available,
                         baseline_passed=passed, baseline_failed=failed, baseline_failing=failing,
-                        lint_available=lint_available, notes=notes)
+                        lint_available=lint_available, baseline_lint_ok=lint_clean, notes=notes)
     run.save("codebase.json", info.to_json())
     return info

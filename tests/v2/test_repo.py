@@ -224,3 +224,38 @@ def test_github_commands_use_body_file(work, monkeypatch):
     monkeypatch.setattr(r, "_run", lambda cmd, cwd, t: subprocess.CompletedProcess(cmd, 1, "", "blocked"))
     assert gh.merge_pr(work, "u") is False
     assert "blocked" in gh.last_error
+
+
+def test_commit_all_with_gitignored_env_and_excluded_paths(work):
+    (work / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (work / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (work / ".env.local").write_text("SECRET=2\n", encoding="utf-8")
+    (work / "logs").mkdir()
+    (work / "logs/events.jsonl").write_text("{}\n", encoding="utf-8")
+    (work / "a.txt").write_text("two\n", encoding="utf-8")
+    assert r.commit_all(work, "feat: change", exclude=["logs/events.jsonl"])
+    committed = r.git(["show", "--name-only", "--format=", "HEAD"], work).splitlines()
+    assert sorted(committed) == [".gitignore", "a.txt"]
+
+
+def test_env_files_never_reach_git_objects(work):
+    (work / ".gitignore").write_text(".env\n", encoding="utf-8")
+    secrets = {".env": "SECRET=ignored\n", ".env.local": "SECRET=local-only\n",
+               "sub/.env.prod": "SECRET=prod-only\n"}
+    for rel, text in secrets.items():
+        (work / rel).parent.mkdir(parents=True, exist_ok=True)
+        (work / rel).write_text(text, encoding="utf-8")
+    (work / "a.txt").unlink()  # deletions are still staged
+    (work / "new dir").mkdir()
+    (work / "new dir/b[1].txt").write_text("b\n", encoding="utf-8")  # spaces and glob characters
+    assert r.commit_all(work, "feat: change")
+    committed = r.git(["-c", "core.quotepath=false", "show", "--name-status", "--format=", "HEAD"], work)
+    assert sorted(committed.splitlines()) == ["A\t.gitignore", "A\tnew dir/b[1].txt", "D\ta.txt"]
+    for rel in secrets:
+        blob = r.git(["hash-object", rel], work)
+        assert r._run(["git", "cat-file", "-e", blob], work, 30).returncode != 0, rel
+
+
+def test_commit_all_skips_when_only_env_files_changed(work):
+    (work / ".env.local").write_text("SECRET=1\n", encoding="utf-8")
+    assert r.commit_all(work, "nothing") is None

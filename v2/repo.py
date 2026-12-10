@@ -16,9 +16,7 @@ from pathlib import Path
 GIT_TIMEOUT = 120
 GH_TIMEOUT = 120
 CLONE_TIMEOUT = 600
-# Never stage secrets files, at any depth (.env, .env.local, sub/.env, ...).
-ENV_EXCLUDES = [":(exclude).env", ":(exclude).env.*",
-                ":(exclude,glob)**/.env", ":(exclude,glob)**/.env.*"]
+STAGE_CHUNK = 100  # paths per `git add` call (Windows limits the command-line length)
 TRAILER = "Co-Authored-By: AutoMind Factory <automind@localhost>"
 FALLBACK_IDENTITY = ["-c", "user.name=AutoMind Factory", "-c", "user.email=automind@localhost"]
 
@@ -101,9 +99,9 @@ def start_branch(repo: Path, name: str, base: str) -> None:
     git(["checkout", "-B", name, base], repo)
 
 
-def commit_all(repo: Path, message: str) -> str | None:
-    """Stage everything (never `.env`) and commit; None if there was nothing to commit."""
-    git(["add", "-A", "--", ".", *ENV_EXCLUDES], repo)
+def commit_all(repo: Path, message: str, exclude: list[str] | None = None) -> str | None:
+    """Stage everything (never `.env`, nor the `exclude` paths) and commit; None if there was nothing to commit."""
+    _stage(repo, exclude)
     if not git(["diff", "--cached", "--name-only"], repo):
         return None
     if TRAILER not in message:
@@ -111,6 +109,59 @@ def commit_all(repo: Path, message: str) -> str | None:
     identity = [] if git(["config", "user.email"], repo, check=False) else FALLBACK_IDENTITY
     git([*identity, "commit", "-m", message], repo)
     return git(["rev-parse", "HEAD"], repo)
+
+
+def tracked_files(repo: Path, ref: str) -> list[str]:
+    """Every file path in commit `ref`."""
+    out = git(["-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", ref], repo)
+    return [line for line in out.splitlines() if line]
+
+
+def is_env_file(path: str) -> bool:
+    """Secrets files, at any depth: `.env`, `.env.local`, `sub/.env.prod`, ..."""
+    name = path.rsplit("/", 1)[-1]
+    return name == ".env" or name.startswith(".env.")
+
+
+def _pending_paths(repo: Path) -> list[str]:
+    """Every changed or new (not ignored) path in the working tree; both names of a rename."""
+    proc = _run(["git", "-c", "core.quotepath=false", "status", "--porcelain", "-uall", "-z"], Path(repo), GIT_TIMEOUT)
+    if proc.returncode != 0:
+        raise GitError(f"`git status` failed: {(proc.stderr or '').strip()[-800:]}")
+    entries = (proc.stdout or "").split("\0")
+    paths, i = [], 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        status, path = entry[:2], entry[3:]
+        paths.append(path)
+        if "R" in status or "C" in status:  # -z puts the original name in the next entry
+            if i < len(entries) and entries[i]:
+                paths.append(entries[i])
+            i += 1
+    return paths
+
+
+def _stage(repo: Path, exclude: list[str] | None = None) -> None:
+    """Stage every change except secrets files and the `exclude` paths (files or folders).
+
+    Those are never staged at all, so their content never reaches `.git/objects`.
+    """
+    excluded = [e.rstrip("/") for e in exclude or []]
+
+    def wanted(path: str) -> bool:
+        return not is_env_file(path) and not any(path == e or path.startswith(e + "/") for e in excluded)
+
+    paths = [p for p in _pending_paths(repo) if wanted(p)]
+    present = [p for p in paths if (Path(repo) / p).exists()]
+    gone = [p for p in paths if p not in present]  # deleted files: stage the deletion
+    for start in range(0, len(present), STAGE_CHUNK):
+        git(["--literal-pathspecs", "add", "-A", "--", *present[start:start + STAGE_CHUNK]], repo)
+    for start in range(0, len(gone), STAGE_CHUNK):
+        git(["--literal-pathspecs", "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--",
+             *gone[start:start + STAGE_CHUNK]], repo)
 
 
 def changed_files(repo: Path, base: str) -> list[str]:
@@ -161,6 +212,38 @@ def revert_paths(repo: Path, base: str, paths: list[str]) -> None:
             target = Path(repo) / path
             if target.is_file():
                 target.unlink()
+
+
+def exclude_locally(repo: Path, patterns: list[str]) -> None:
+    """Add patterns to `.git/info/exclude` (this clone only, never committed)."""
+    exclude = Path(git(["rev-parse", "--git-path", "info/exclude"], repo))
+    exclude = exclude if exclude.is_absolute() else Path(repo) / exclude
+    text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+    missing = [p for p in patterns if p not in text.splitlines()]
+    if missing:
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        if text and not text.endswith("\n"):
+            text += "\n"
+        exclude.write_text(text + "\n".join(missing) + "\n", encoding="utf-8", newline="\n")
+
+
+def working_change(repo: Path, base: str, max_chars: int = 60000, skip: str = ".factory") -> tuple[list[str], str]:
+    """Stage the uncommitted work (never `.env`) and return (files, diff) against `base`, without `skip`."""
+    _stage(repo)
+    only = ["--", ".", f":(exclude){skip}"]
+    names = git(["-c", "core.quotepath=false", "diff", "--cached", "--name-only", base, *only], repo)
+    text = git(["diff", "--cached", base, *only], repo)
+    if len(text) > max_chars:
+        text = text[:max_chars] + "\n... [diff truncated]"
+    return [line for line in names.splitlines() if line], text
+
+
+def clean_worktree(repo: Path, keep: str = ".factory") -> None:
+    """Throw away every uncommitted change (like reset --hard + clean -fd) except under `keep`."""
+    others = ["--", ".", f":(exclude){keep}"]
+    git(["reset", "-q", "HEAD", *others], repo, check=False)  # unstage (may be a no-op)
+    git(["checkout", "HEAD", *others], repo)
+    git(["clean", "-fdq", *others], repo)
 
 
 # --- GitHub ----------------------------------------------------------------

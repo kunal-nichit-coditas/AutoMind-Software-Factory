@@ -18,15 +18,19 @@ SYSTEM = """You are a code reviewer. Check the program and its tests against the
 VERDICT_LINE = re.compile(r"^[ \t*`]*VERDICT:[ \t*`]*(APPROVE|CHANGES_REQUESTED)[ \t*`.]*$", flags=re.I | re.M)
 
 
+def parse_verdict(text: str) -> str | None:
+    """The last `VERDICT:` line's value (APPROVE / CHANGES_REQUESTED), or None when there is none."""
+    matches = VERDICT_LINE.findall(text or "")
+    return matches[-1].upper() if matches else None
+
+
 def review(run: Run, spec: str, test_output: str, round_no: int) -> tuple[str, str]:
     """Returns (verdict, review_text). A missing verdict counts as CHANGES_REQUESTED."""
     run.log.emit("station_started", station="review", attempt=round_no)
     prompt = f"Spec:\n{spec}\n\nCode:\n{files.read_tree(run.app_dir)}\n\nTest output:\n{test_output}\n"
     text = run.call_llm("review", SYSTEM, prompt)
-    matches = VERDICT_LINE.findall(text)
-    if matches:
-        verdict = matches[-1].upper()
-    else:
+    verdict = parse_verdict(text)
+    if verdict is None:
         verdict = "CHANGES_REQUESTED"
         run.log.emit("decision", text="reviewer gave no verdict; treating as CHANGES_REQUESTED")
     run.save(f"06-review-{round_no}.md", text.rstrip() + "\n")

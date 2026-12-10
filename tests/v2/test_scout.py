@@ -120,3 +120,19 @@ def test_scout_missing_lint_tool_is_not_available(tmp_path):
     settings.commands["lint"] = "definitely-not-a-real-linter-xyz"
     run, _ = make_run(repo, settings)
     assert not scout(run).lint_available
+
+
+def test_scout_records_whether_baseline_lint_was_clean(tmp_path):
+    repo = make_python_repo(tmp_path)
+    settings = Settings()
+    settings.commands["lint"] = 'python -c "import sys; sys.exit(1)"'
+    run, _ = make_run(repo, settings)
+    info = scout(run)
+    assert info.lint_available and not info.baseline_lint_ok
+
+
+def test_codebase_info_conventions_excerpt():
+    from v2.stations.scout import CodebaseInfo
+    info = CodebaseInfo(notes="## Overview\nx\n## Conventions\nsnake_case\n## Risks\nnone\n")
+    assert info.conventions() == "## Conventions\nsnake_case"
+    assert CodebaseInfo(notes="plain notes " * 400).conventions() == ("plain notes " * 400)[:3000].strip()
