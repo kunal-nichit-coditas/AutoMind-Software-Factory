@@ -129,10 +129,26 @@ def test_failed_and_running_tasks_are_locked(tmp_path):
     assert [(t.title, t.status) for t in new] == [("title T01", "failed"), ("title T02", "running")]
 
 
-def test_llm_error_goes_to_fallback(tmp_path):
-    run, _ = make_run(tmp_path, {})  # FakeLLM raises AssertionError: no reply
+def test_call_error_goes_to_fallback_without_repair(tmp_path):
+    calls = []
+
+    def broken(station, system, prompt):
+        calls.append(station)
+        raise ConnectionError("down")
+    repo = make_python_repo(tmp_path)
+    run = RunV2.create(repo, Settings(), {"planner": broken}, echo=False, run_id="T")
     _, new = apply_change(run, "CR-1", "x", SPEC, [], CodebaseInfo())
-    assert new[0].title == "Apply change request CR-1"
+    assert new[0].title == "Apply change request CR-1" and calls == ["change"]
+    assert any("ConnectionError" in e.get("text", "") for e in events(repo))
+
+
+def test_spec_losing_all_headings_is_rejected(tmp_path):
+    bad = json.dumps({"spec": "Add mul. AC1: mul works. Plenty of other words here to pass the length check.",
+                      "summary": "s", "ops": {}})
+    good = json.dumps({"spec": SPEC + "more\n", "summary": "s", "ops": {}})
+    run, repo = make_run(tmp_path, {"change": [bad, good]})
+    assert apply_change(run, "CR-1", "x", SPEC, [], CodebaseInfo())[0] == SPEC + "more\n"
+    assert any("lost every section heading" in e.get("text", "") for e in events(repo))
 
 
 def test_non_utf8_and_fresh_dropped_files(tmp_path):

@@ -132,27 +132,38 @@ def _apply_ops(run: RunV2, ops: dict, tasks: list[Task]) -> tuple[list[Task], li
     return tasks + added, applied
 
 
+def _fallback(spec: str, cr_id: str, text: str) -> tuple[str, str, dict]:
+    """Keep the spec, record the request in it and add one task that applies the request."""
+    new_spec = f"{spec.rstrip()}\n\n## Change requests\n- {cr_id}: {text}\n"
+    summary = "Fallback: change request recorded in the spec and added as one task."
+    ops = {"add": [{"title": f"Apply change request {cr_id}", "goal": text, "acs": [], "files_to_edit": []}]}
+    return new_spec, summary, ops
+
+
 def apply_change(run: RunV2, cr_id: str, text: str, spec: str, tasks: list[Task],
                  info: CodebaseInfo) -> tuple[str, list[Task]]:
     """Ask the planner how the change request alters spec and tasks; fall back to one extra task."""
     run.log.emit("station_started", station="change", attempt=1)
     prompt = (f"Change request {cr_id}:\n{text}\n\nCurrent spec:\n{spec}\n\nCurrent tasks:\n{_describe(tasks)}\n")
+    # Model and transport errors (RateLimited included) are deliberately NOT re-raised: a change
+    # request must never be lost. If the model is really down, the next task's call will surface it.
     try:
         reply = run.call("planner", "change", SYSTEM, prompt)
-        new_spec, summary, ops = _parse_reply(reply, spec)
-    except CHANGE_ERRORS as first_error:
-        run.log.emit("decision", text=f"change reply invalid ({first_error}) → asking for a repair")
-        reply = locals().get("reply", "")
-        repair = (f"{prompt}\nYour previous reply was rejected. Error: {first_error}\n"
-                  f"Previous reply:\n{reply[:3000]}\n\nReply again with a valid JSON object only.")
+    except Exception as error:
+        run.log.emit("decision", text=f"change station call failed: {type(error).__name__} → fallback task")
+        new_spec, summary, ops = _fallback(spec, cr_id, text)
+    else:
         try:
-            new_spec, summary, ops = _parse_reply(run.call("planner", "change", SYSTEM, repair), spec)
-        except CHANGE_ERRORS as second_error:
-            run.log.emit("decision", text=f"change reply still invalid ({second_error}) → fallback task")
-            new_spec = f"{spec.rstrip()}\n\n## Change requests\n- {cr_id}: {text}\n"
-            summary = "Fallback: change request recorded in the spec and added as one task."
-            ops = {"add": [{"title": f"Apply change request {cr_id}", "goal": text, "acs": [],
-                            "files_to_edit": []}]}
+            new_spec, summary, ops = _parse_reply(reply, spec)
+        except CHANGE_ERRORS as first_error:
+            run.log.emit("decision", text=f"change reply invalid ({first_error}) → asking for a repair")
+            repair = (f"{prompt}\nYour previous reply was rejected. Error: {first_error}\n"
+                      f"Previous reply:\n{reply[:3000]}\n\nReply again with a valid JSON object only.")
+            try:
+                new_spec, summary, ops = _parse_reply(run.call("planner", "change", SYSTEM, repair), spec)
+            except CHANGE_ERRORS as second_error:
+                run.log.emit("decision", text=f"change reply still invalid ({second_error}) → fallback task")
+                new_spec, summary, ops = _fallback(spec, cr_id, text)
     new_tasks, applied = _apply_ops(run, ops, tasks)
     run.save(f"changes/{cr_id}-spec-before.md", spec)
     run.save("02-spec.md", new_spec)

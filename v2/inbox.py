@@ -151,4 +151,6 @@ class ChangeInbox:
     @staticmethod
     def _fetch(url: str) -> str:
         with urllib.request.urlopen(url, timeout=POLL_URL_TIMEOUT_S) as response:
+            if not response.geturl().startswith(("http://", "https://")):  # a redirect to file:// etc.
+                raise ValueError("redirected to a non-http(s) URL")
             return response.read(URL_BODY_CHARS * 4).decode("utf-8", errors="replace")
