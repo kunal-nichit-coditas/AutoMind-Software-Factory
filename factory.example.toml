@@ -1,0 +1,66 @@
+# Copy to factory.toml (git-ignored) and fill in. API keys go in .env, never here:
+# each role names the environment variable that holds its key via key_env.
+
+# Any OpenAI-compatible endpoint works. Examples of base_url:
+#   Groq:       https://api.groq.com/openai/v1
+#   OpenRouter: https://openrouter.ai/api/v1
+#   Ollama:     http://localhost:11434/v1   (local; key can be any non-blank value)
+
+# Used by any role that has no table of its own.
+[models.default]
+base_url = "https://api.groq.com/openai/v1"
+model = "your-open-weight-model"
+key_env = "OPENWEIGHT_API_KEY"
+edit_format = "diff"        # Aider edit format: diff | whole | ...
+price_in_per_m = 0.0        # USD per million input tokens (for cost reporting)
+price_out_per_m = 0.0       # USD per million output tokens
+
+# Per-role overrides (uncomment to use a different model for a role):
+# [models.scout]
+# base_url = "https://openrouter.ai/api/v1"
+# model = "your-scout-model"
+# key_env = "OPENWEIGHT_API_KEY"
+#
+# [models.planner]
+# base_url = "http://localhost:11434/v1"
+# model = "your-local-model"
+# key_env = "OPENWEIGHT_API_KEY"
+#
+# [models.coder]
+# base_url = "https://api.groq.com/openai/v1"
+# model = "your-coder-model"
+# key_env = "OPENWEIGHT_API_KEY"
+# edit_format = "diff"
+#
+# [models.reviewer]
+# base_url = "https://api.groq.com/openai/v1"
+# model = "your-reviewer-model"
+# key_env = "OPENWEIGHT_API_KEY"
+
+# Optional overrides of the auto-detected commands. Blank means detect.
+[commands]
+install = ""
+test = ""
+lint = ""
+
+[report]
+url = ""
+interval_s = 180
+team = "AutoMind"
+auth_header = ""
+
+[git]
+merge_final = true
+use_github_prs = true
+
+[limits]
+max_tasks = 8
+task_attempts = 3
+review_reworks = 1
+deadline_minutes = 150
+
+[timeouts]
+install_s = 600
+test_s = 300
+lint_s = 120
+aider_s = 600
