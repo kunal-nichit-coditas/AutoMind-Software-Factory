@@ -85,7 +85,11 @@ def _detect_node(repo: Path) -> dict:
         scripts = json.loads(_read(repo / "package.json")).get("scripts") or {}
     except (ValueError, AttributeError):
         scripts = {}
-    test = scripts.get("test", "") if isinstance(scripts, dict) else ""
+    if not isinstance(scripts, dict):
+        scripts = {}
+    test = scripts.get("test", "")
+    if not isinstance(test, str):
+        test = ""
     has_test = bool(test) and NPM_STUB not in test
     return {
         "install": "npm ci" if (repo / "package-lock.json").exists() else "npm install",
@@ -176,7 +180,7 @@ def _parse_maven(output: str):
 
 def _parse_jest_vitest(output: str):
     # jest: "Tests:  1 failed, 4 passed, 5 total"; vitest: "Tests  2 failed | 7 passed (9)"
-    lines = re.findall(r"^\s*Tests:?\s+(.*(?:passed|failed).*)$", output, re.M)
+    lines = re.findall(r"^[ \t]*Tests:?[ \t]+(.*(?:passed|failed).*)$", output, re.M)
     if not lines:
         return None
     return _count(r"(\d+) passed", lines[-1]), _count(r"(\d+) failed", lines[-1])
@@ -193,28 +197,37 @@ def _parse_pytest(output: str):
 
 def _parse_mocha(output: str):
     # mocha: "  5 passing (12ms)" / "  2 failing"
-    passing = re.findall(r"^\s*(\d+) passing\b", output, re.M)
-    failing = re.findall(r"^\s*(\d+) failing\b", output, re.M)
+    passing = re.findall(r"^[ \t]*(\d+) passing\b", output, re.M)
+    failing = re.findall(r"^[ \t]*(\d+) failing\b", output, re.M)
     if not passing and not failing:
         return None
     return int(passing[-1]) if passing else 0, int(failing[-1]) if failing else 0
 
 
+def _parse_node_test(output: str):
+    # node --test: TAP "# pass 1" / "# fail 1", spec reporter "ℹ pass 1" / "ℹ fail 1"
+    passed = re.findall(r"^(?:#|ℹ) pass (\d+)", output, re.M)
+    failed = re.findall(r"^(?:#|ℹ) fail (\d+)", output, re.M)
+    if not passed and not failed:
+        return None
+    return int(passed[-1]) if passed else 0, int(failed[-1]) if failed else 0
+
+
 def _parse_go(output: str):
     # go test -v: count "--- PASS"/"--- FAIL" lines; otherwise "ok pkg" / "FAIL pkg" lines
-    passed = len(re.findall(r"^\s*--- PASS", output, re.M))
-    failed = len(re.findall(r"^\s*--- FAIL", output, re.M))
+    passed = len(re.findall(r"^[ \t]*--- PASS", output, re.M))
+    failed = len(re.findall(r"^[ \t]*--- FAIL", output, re.M))
     if passed or failed:
         return passed, failed
-    passed = len(re.findall(r"^ok\s+\S+", output, re.M))
-    failed = len(re.findall(r"^FAIL\s+\S+", output, re.M))
+    passed = len(re.findall(r"^ok {0,2}\t\S+", output, re.M))
+    failed = len(re.findall(r"^FAIL\t\S+", output, re.M))
     return (passed, failed) if passed or failed else None
 
 
 def parse_test_counts(output: str) -> tuple[int, int] | None:
     """Return (passed, failed) from a known runner's output, else None."""
     for parser in (_parse_cargo, _parse_maven, _parse_jest_vitest,
-                   _parse_pytest, _parse_mocha, _parse_go):
+                   _parse_pytest, _parse_mocha, _parse_node_test, _parse_go):
         try:
             result = parser(output or "")
         except (ValueError, TypeError):
@@ -231,16 +244,18 @@ def failing_test_ids(output: str) -> set[str]:
     # pytest: "FAILED path::test - message" / "ERROR path::test"
     ids.update(re.findall(r"^(?:FAILED|ERROR) (\S+::\S+)", output, re.M))
     # jest: "✕ name (5 ms)"
-    for name in re.findall(r"^\s*[✕×✗] (.+?)(?: \(\d+ ?ms\))?\s*$", output, re.M):
+    for name in re.findall(r"^[ \t]*[✕×✗] (.+?)(?: \(\d+ ?ms\))?[ \t]*$", output, re.M):
         ids.add(name)
     # go: "--- FAIL: TestName (0.00s)"
-    ids.update(re.findall(r"^\s*--- FAIL: (\S+)", output, re.M))
+    ids.update(re.findall(r"^[ \t]*--- FAIL: (\S+)", output, re.M))
+    # node --test (TAP): "not ok 2 - name"
+    ids.update(m.strip() for m in re.findall(r"^[ \t]*not ok \d+ - (.+?)(?: # .*)?$", output, re.M))
     # mocha: numbered entries after the "N failing" line; title may wrap onto the next line
-    marker = re.search(r"^\s*\d+ failing\b", output, re.M)
+    marker = re.search(r"^[ \t]*\d+ failing\b", output, re.M)
     if marker:
         lines = output[marker.end():].splitlines()
         for i, line in enumerate(lines):
-            m = re.match(r"^\s*\d+\) (.+)$", line)
+            m = re.match(r"^[ \t]*\d+\) (.+)$", line)
             if m:
                 name = m.group(1).strip()
                 if i + 1 < len(lines) and lines[i + 1].strip().endswith(":"):

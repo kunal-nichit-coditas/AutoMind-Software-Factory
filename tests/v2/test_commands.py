@@ -53,9 +53,20 @@ test a ... ok
 test b ... FAILED
 test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 """
+NODE_TAP_OUT = """\
+TAP version 13
+ok 1 - a
+not ok 2 - b
+# tests 2
+# pass 1
+# fail 1
+"""
+NODE_SPEC_OUT = "✔ a (0.5ms)\n✖ b (0.2ms)\nℹ tests 2\nℹ pass 1\nℹ fail 1\n"
 
 
 @pytest.mark.parametrize("output,expected", [
+    (NODE_TAP_OUT, (1, 1)),
+    (NODE_SPEC_OUT, (1, 1)),
     (PYTEST_OUT, (5, 3)),
     (PYTEST_OK, (8, 0)),
     (JEST_OUT, (4, 1)),
@@ -79,6 +90,7 @@ def test_failing_test_ids():
     assert failing_test_ids(JEST_OUT) == {"adds numbers"}
     assert failing_test_ids(GO_VERBOSE_OUT) == {"TestB"}
     assert failing_test_ids(MOCHA_OUT) == {"Suite A does thing:", "Suite B other thing:"}
+    assert failing_test_ids(NODE_TAP_OUT) == {"b"}
     assert failing_test_ids("nothing here") == set()
 
 
@@ -160,3 +172,14 @@ def test_override_wins_per_key(tmp_path):
     (tmp_path / "go.mod").write_text("module x\n", encoding="utf-8")
     got = detect_commands(tmp_path, {"test": "make check", "lint": ""})
     assert got == {"install": "go mod download", "test": "make check", "lint": "go vet ./..."}
+
+
+def test_run_cmd_timeout_kills_grandchild(tmp_path):
+    child = ("import subprocess, sys, time; "
+             "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+             "time.sleep(30)")
+    script = tmp_path / "parent.py"
+    script.write_text(child, encoding="utf-8")
+    start = time.time()
+    res = run_cmd(f'"{sys.executable}" "{script}"', tmp_path, 2)
+    assert res.timed_out and time.time() - start < 10
