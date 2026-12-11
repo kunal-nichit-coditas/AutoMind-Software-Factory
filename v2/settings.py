@@ -1,7 +1,10 @@
 """v2 settings: model roles, commands, limits and timeouts, loaded from factory.toml."""
 import tomllib
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+from typing import Callable
+
+ROLES = ("scout", "planner", "coder", "reviewer")  # the model roles a run uses
 
 
 @dataclass
@@ -13,8 +16,9 @@ class ModelRole:
     edit_format: str = "diff"
     price_in_per_m: float = 0.0
     price_out_per_m: float = 0.0
-    reasoning_tag: str = ""  # tag models wrap inline reasoning in, e.g. "thought" (informational)
+    reasoning_tag: str = ""  # tag models wrap inline reasoning in, e.g. "thought" (Aider removes it)
     timeout_s: int = 600  # per-request timeout for slow open-weight models
+    name: str = ""  # provider name shown in events: the [providers.<name>] key, or the role for inline configs
 
 
 @dataclass
@@ -60,7 +64,9 @@ class Timeouts:
 
 @dataclass
 class Settings:
-    models: dict[str, ModelRole] = field(default_factory=dict)
+    models: dict[str, ModelRole] = field(default_factory=dict)  # role -> its primary provider
+    providers: dict[str, ModelRole] = field(default_factory=dict)  # named [providers.*] blocks
+    fallbacks: dict[str, list[str]] = field(default_factory=dict)  # role -> ordered backup provider names
     commands: dict[str, str] = field(default_factory=lambda: {"install": "", "test": "", "lint": ""})
     report: ReportSettings = field(default_factory=ReportSettings)
     inbox: InboxSettings = field(default_factory=InboxSettings)
@@ -77,11 +83,50 @@ class Settings:
             return self.models["default"]
         raise KeyError(f"no model configured for role '{name}' (and no [models.default])")
 
+    def prices_for(self, role: str, provider: str | None = None) -> ModelRole | None:
+        """Where a call's prices come from: the role's own settings when its primary answered (so role
+        overrides win), else the named provider; None when neither is configured."""
+        try:
+            primary = self.role(role)
+        except KeyError:
+            primary = None
+        if provider and (primary is None or primary.name != provider):
+            return self.providers.get(provider, primary)
+        return primary
+
+    def chain(self, name: str, key_lookup: Callable[[str], str | None] | None = None) -> list[ModelRole]:
+        """The role's primary provider followed by its fallbacks, in order.
+
+        With `key_lookup`, fallbacks whose key env var is not set are left out (the primary never is:
+        a missing primary key is reported before the run starts).
+        """
+        primary = self.role(name)
+        chain = [primary]
+        for backup in self.fallbacks.get(name if name in self.models else "default", []):
+            provider = self.providers[backup]
+            if provider.name in {p.name for p in chain}:
+                continue
+            if key_lookup is not None and not key_lookup(provider.key_env):
+                continue
+            chain.append(provider)
+        return chain
+
 
 def _build(cls, data: dict):
     """Make a dataclass from a dict, ignoring unknown keys."""
     names = {f.name for f in fields(cls)}
     return cls(**{k: v for k, v in data.items() if k in names})
+
+
+def _role_model(role: str, table: dict, providers: dict[str, ModelRole]) -> ModelRole:
+    """A [models.<role>] table: either inline fields, or `provider = "<name>"` plus optional overrides."""
+    own = {k: v for k, v in table.items() if k not in ("provider", "fallbacks")}
+    base = table.get("provider")
+    if base is None:
+        return _build(ModelRole, {"name": role, **own})
+    if base not in providers:
+        raise ValueError(f"[models.{role}] provider '{base}' is not defined in a [providers.{base}] block")
+    return _build(ModelRole, {**asdict(providers[base]), **own, "name": base})
 
 
 def load_settings(path: Path | None) -> Settings:
@@ -91,8 +136,18 @@ def load_settings(path: Path | None) -> Settings:
     data = tomllib.loads(Path(path).read_text(encoding="utf-8"))
     commands = {"install": "", "test": "", "lint": ""}
     commands.update({k: v for k, v in data.get("commands", {}).items() if k in commands})
+    providers = {name: _build(ModelRole, {**p, "name": name}) for name, p in data.get("providers", {}).items()}
+    models, fallbacks = {}, {}
+    for role, table in data.get("models", {}).items():
+        models[role] = _role_model(role, table, providers)
+        fallbacks[role] = list(table.get("fallbacks", []))
+        unknown = [n for n in fallbacks[role] if n not in providers]
+        if unknown:
+            raise ValueError(f"[models.{role}] fallbacks name unknown providers: {', '.join(unknown)}")
     return Settings(
-        models={name: _build(ModelRole, m) for name, m in data.get("models", {}).items()},
+        models=models,
+        providers=providers,
+        fallbacks=fallbacks,
         commands=commands,
         report=_build(ReportSettings, data.get("report", {})),
         inbox=_build(InboxSettings, data.get("inbox", {})),

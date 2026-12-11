@@ -24,6 +24,43 @@ price_out_per_m = 0.0       # USD per million output tokens
 # timeout_s = 900             # Gemma is slow (30-100 s per reply)
 # edit_format = "whole"       # safer for weaker models on small files
 
+# Backup providers (failover). When a provider runs out of quota or credits (HTTP 402, a 429 that says
+# "per day"/"quota"/"credits", or a reset hours away), or keeps failing (5xx, timeouts after 2 retries),
+# the usage proxy switches the role to the next provider in `fallbacks` and replays the request.
+# A fallback whose key env var is not set is skipped. EXAMPLES: check model names and free tiers first.
+#
+# [providers.gemma]           # Gemma 4 (open-weight) via the Gemini API key
+# base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+# model = "gemma-4-31b-it"
+# key_env = "Gemini_API_Key"
+# reasoning_tag = "thought"
+# timeout_s = 900
+#
+# [providers.groq]            # example: an open-weight model on Groq's free tier
+# base_url = "https://api.groq.com/openai/v1"
+# model = "qwen/qwen3-32b"
+# key_env = "GROQ_API_KEY"
+# reasoning_tag = "think"
+#
+# [providers.openrouter]      # example: a ":free" open-weight model on OpenRouter
+# base_url = "https://openrouter.ai/api/v1"
+# model = "meta-llama/llama-3.3-70b-instruct:free"
+# key_env = "OPENROUTER_API_KEY"
+#
+# [providers.ollama]          # example: a local model, the last resort (no quota at all)
+# base_url = "http://localhost:11434/v1"
+# model = "qwen2.5-coder:7b"
+# key_env = "OLLAMA_API_KEY"   # Ollama ignores the key; set the variable to any non-blank value
+# timeout_s = 900
+#
+# Then point a role at a provider and list its backups, in order (instead of inline fields):
+# [models.default]
+# provider = "gemma"
+# fallbacks = ["groq", "openrouter", "ollama"]
+# edit_format = "whole"        # role fields may still override the provider's
+#
+# A role with its own [models.<role>] table does NOT inherit default's fallbacks: list them there too.
+
 # Per-role overrides (uncomment to use a different model for a role):
 # [models.scout]
 # base_url = "https://openrouter.ai/api/v1"

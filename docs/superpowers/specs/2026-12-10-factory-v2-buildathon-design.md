@@ -195,6 +195,44 @@ install = ""  ; test = ""  ; lint = ""
 - `tools/mock_report_server.py` + a rehearsal checklist (`REHEARSAL.md`) timing a full run.
 - Recorded rehearsal run for replay.
 
+### 5.7 Provider failover
+
+The user's rule (2026-12-11): a provider running out of tokens or quota must not stop a hands-off run.
+Failover lives in the usage proxy, so every client (role asks and any coding engine) benefits.
+
+- Config: named `[providers.<name>]` blocks (same fields as a model role); a role says `provider = "<name>"`
+  and `fallbacks = [...]` (inline roles still work). `Settings.chain(role)` = primary + fallbacks;
+  `Settings.role(role)` stays the primary.
+- One pure function `classify(status, headers, body) -> ok | retry | switch | fail`:
+  switch = 402; a 429 with hard words (per day / per-day / perday / credits / insufficient); a 429 with soft signals
+  ("quota", Gemini RESOURCE_EXHAUSTED + QuotaFailure) unless its reset is known and <= 30 s (per-minute limits retry);
+  any other 429 whose reset is > 300 s. Retry = other 429, 408, 500, 502, 503, 504 (and connection errors);
+  fail = other 4xx, passed through. OpenRouter's 200-with-`error` is classified by its `code`. The reset is read
+  from retry-after, else Gemini's retryDelay, else the x-ratelimit-reset* matching the limit named in the body
+  (else the soonest) - never the max of unrelated limits (Groq always sends a minutes-long reset-requests).
+- Retry-class: at most 2 proxy-side retries (2 s, 5 s; a retry-after <= 30 s is honoured) within a 45 s budget per
+  provider and request; the budget counts the upstream calls' own time as well as the waits. A timeout switches at
+  once (it already used the provider's whole `timeout_s`). 401/403 on a fallback and a fallback without its key
+  disable it for the run.
+- Streaming (SSE) replies are passed through as they are: an error inside a stream is not classified.
+- On switch: the provider is out of rotation until its reset (at least 60 s; 10 min for daily/credit limits), else
+  for the run; an OpenRouter 402 "can only afford" (too many max_tokens for the balance) and a provider that kept
+  failing are out for 10 min. `decision` + `provider_switched{role, from, to, reason}` events (provider error text
+  with URLs redacted); the same request is replayed on the next provider. All exhausted: the last answer is passed
+  through (normal rate-limit handling) plus `decision "all providers exhausted (<role>)"`. A recovered primary is
+  used again (switch event "available again").
+- The proxy strips inline reasoning (`<think>`, `<thought>`, ...) from 200 non-streaming completion replies, so a
+  backup with a different tag than the primary is clean for every client, Aider included; replies without tags
+  are passed byte for byte, and token usage is recorded on the original reply.
+- The upstream call uses the active provider's `timeout_s`; clients wait for the whole chain.
+- `llm_usage` names its `provider`; cost uses that provider's prices (a role's own price overrides win for its
+  primary). A role with its own `[models.<role>]` table must list its own `fallbacks` (it does not inherit default's). Metrics/report: `providers`,
+  `provider_switches`; REPORT.md lists the switches. A chain of one behaves exactly as before (no proxy retries).
+
+### 5.8 Multiple coding engines
+
+Placeholder: Aider, OpenCode and Goose behind `CodeEngine` with fallback (Task 17).
+
 ## 6. Decided by the user
 - Approach B (our orchestrator + Aider as coding node).
 - Prior work allowed; build and rehearse before Saturday.

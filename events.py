@@ -98,6 +98,9 @@ def format_event(event: dict) -> str:
         tokens_in, tokens_out = event.get("prompt_tokens"), event.get("completion_tokens")
         tokens = "? tokens" if tokens_in is None else f"{tokens_in}→{tokens_out} tokens"
         return f"  · {event.get('role', '')} {tokens} {event.get('seconds', 0):.1f}s"
+    if kind == "provider_switched":
+        return (f"  ⇆ {event.get('role', '')}: provider {event.get('from', '')} → {event.get('to', '')}"
+                f" ({event.get('reason', '')})")
     if kind == "report_sent":
         if event.get("ok"):
             return "  ↑ report sent"

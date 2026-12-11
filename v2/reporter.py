@@ -155,6 +155,11 @@ class Reporter:
                 result["status"] = self._post(payload, timeout)
             except urllib.error.HTTPError as e:  # includes refused redirects
                 result["status"], result["error"] = e.code, f"HTTP {e.code}"
+            except TimeoutError:  # the socket timed out just before the join did: same outcome
+                result["error"] = "timeout"
+            except urllib.error.URLError as e:
+                timed_out = isinstance(e.reason, TimeoutError)
+                result["error"] = "timeout" if timed_out else redact(f"{type(e).__name__}: {e}", self.cfg.url)
             except Exception as e:
                 result["error"] = redact(f"{type(e).__name__}: {e}", self.cfg.url)
 
