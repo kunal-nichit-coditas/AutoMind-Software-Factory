@@ -7,6 +7,7 @@ Everything here is deterministic and cheap: string matching, no model calls.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -124,10 +125,16 @@ def load_standards(folder: Path, log=None) -> list[Standard]:
 _CACHE: dict[tuple, list[Standard]] = {}
 
 
+def _fingerprint(path: Path) -> tuple:
+    """(name, size, sha1 of the bytes): content-based, since file times are too coarse on Windows."""
+    data = path.read_bytes()
+    return (path.name, len(data), hashlib.sha1(data).hexdigest())
+
+
 def _load_cached(folder: Path, log=None) -> list[Standard]:
-    """load_standards, remembered while the folder's files are unchanged (prompts ask for them many times a run)."""
+    """load_standards, remembered while the folder's file contents are unchanged (prompts ask for them many times a run)."""
     folder = Path(folder)
-    stamp = tuple((p.name, p.stat().st_mtime_ns) for p in sorted(folder.glob("*.md"))) if folder.is_dir() else ()
+    stamp = tuple(_fingerprint(p) for p in sorted(folder.glob("*.md"))) if folder.is_dir() else ()
     key = (str(folder.resolve()), stamp)
     if key not in _CACHE:
         _CACHE[key] = load_standards(folder, log)

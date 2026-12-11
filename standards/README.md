@@ -19,6 +19,8 @@ Keys are `key: value` or `key: [a, "b c"]` (quoted or bare strings). No YAML lib
 | `required_text` | informational only: REPORT.md says whether the repo contains it (never a gate) |
 
 A standard applies when a file glob matches AND enough distinct whole-word markers are found, or when the problem/spec mentions a marker. Lists must fit on one line.
+
+Note: package.json is parsed per line (`"name": "version"` pairs), so a banned name used as a key outside the dependency blocks also matches. This is rare and deliberate.
 Files without a valid front-matter block are skipped (a decision is logged).
 
 ## How the factory uses them
