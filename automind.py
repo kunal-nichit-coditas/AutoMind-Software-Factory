@@ -41,6 +41,9 @@ ROLES = ("scout", "planner", "coder", "reviewer")
 PROBLEM_FETCH_TIMEOUT_S = 30
 FAKE_DELAY_S = 1.0  # per scripted model call with --fake, so a person can follow along
 FAKE_PROBLEM = "Add a mul(a, b) function to calc.py that multiplies two numbers."
+FAKE_CHANGE_REQUEST = "Also add div(a, b)"  # the rehearsal's change request: post it on the page mid-run
+INTERRUPTED = "Final status: CRASHED (interrupted)"
+EXIT_INTERRUPTED = 130  # the usual exit code after Ctrl+C
 
 
 # ---------------------------------------------------------------- inputs
@@ -134,7 +137,11 @@ def make_reporter(settings: Settings) -> Reporter | None:
 
 
 def run_fake(args: argparse.Namespace) -> int:
-    """A scripted rehearsal: a fresh practice repo, a fake model and a fake coder. No keys, no network."""
+    """A scripted rehearsal: a fresh practice repo, a fake model and a fake coder. No keys, no network.
+
+    With --ui, post FAKE_CHANGE_REQUEST ("Also add div(a, b)") on the page before the first task ends:
+    the fake planner adds task T02 "Add div" and the fake coder completes it.
+    """
     repo = make_practice_repo(WORKSPACES / "fake-practice")
     asks = {role: _slowed(ask) for role, ask in fake_asks().items()}
     settings = load_settings(Path(args.config)) if args.config and Path(args.config).exists() else Settings()
@@ -156,7 +163,11 @@ def launch(args: argparse.Namespace, repo: Path, problem: str, settings: Setting
     """
     if args.ui:
         return run_with_dashboard(args, repo, problem, settings, execute)
-    status = execute(None if args.auto else terminal_human, None)
+    try:
+        status = execute(None if args.auto else terminal_human, None)
+    except KeyboardInterrupt:  # the run already wrote its CRASHED report
+        print(INTERRUPTED)
+        return EXIT_INTERRUPTED
     print_outcome(repo, status)
     return 0 if status == "DONE" else 1
 
@@ -198,10 +209,17 @@ def fake_asks() -> dict:
                         "files_to_edit": ["calc.py", "test_mul.py"], "files_to_read": ["calc.py"],
                         "acs": ["AC1"], "test_expectation": "test_mul in test_mul.py", "no_test": False,
                         "depends_on": []}])
+    change = json.dumps({  # the reply to the rehearsal's change request ("Also add div(a, b)")
+        "spec": spec + "\n## Change requests\n- CR: add div(a, b)\n",
+        "summary": "Added div(a, b) as one new task; the mul work is unchanged.",
+        "ops": {"keep": ["T01"], "add": [{
+            "title": "Add div", "goal": "Add div(a, b) to calc.py with a test.",
+            "files_to_edit": ["calc.py", "test_div.py"], "files_to_read": ["calc.py"], "acs": [],
+            "test_expectation": "test_div in test_div.py", "no_test": False, "depends_on": []}]}})
     fake = FakeLLM({
         "scout": ["## Overview\nA tiny calculator.\n## Conventions\nsnake_case; pytest tests in test_*.py\n"],
-        "spec": [spec], "plan": [plan],
-        "review": ["mul is correct and tested.\nVERDICT: APPROVE"],
+        "spec": [spec], "plan": [plan], "change": [change],
+        "review": ["The change is correct and tested.\nVERDICT: APPROVE"] * 2,  # one per task
         "accept": ['{"AC1": true, "notes": "mul(2, 3) == 6 is tested"}'],
     })
     return {role: fake for role in ROLES}
@@ -213,7 +231,10 @@ def fake_engine():
     code = ("def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n\n\n"
             "def mul(a, b):\n    return a * b\n")
     test = "from calc import mul\n\n\ndef test_mul():\n    assert mul(2, 3) == 6\n"
-    return FakeEngine({"T01": [{"calc.py": code, "test_mul.py": test}]})
+    with_div = code + "\n\ndef div(a, b):\n    return a / b\n"
+    div_test = "from calc import div\n\n\ndef test_div():\n    assert div(6, 3) == 2\n"
+    return FakeEngine({"T01": [{"calc.py": code, "test_mul.py": test}],
+                       "T02": [{"calc.py": with_div, "test_div.py": div_test}]})  # after "Also add div(a, b)"
 
 
 def _slowed(ask):
@@ -251,7 +272,11 @@ def run_with_dashboard(args: argparse.Namespace, repo: Path, problem: str, setti
     if server is None:
         return 1
     try:
-        dash.run_here(problem)  # a crash is printed by the dashboard and leaves no status
+        try:
+            dash.run_here(problem)  # a crash is printed by the dashboard and leaves no status
+        except KeyboardInterrupt:  # the run already wrote its CRASHED report
+            print(INTERRUPTED)
+            return EXIT_INTERRUPTED
         status = live.get("status", "CRASHED")
         print_outcome(repo, status)
         print("The dashboard stays open with the final picture; press Ctrl+C to stop it.", flush=True)
@@ -373,7 +398,8 @@ def replay_with_dashboard(args: argparse.Namespace, folder: Path) -> int:
         result["status"] = replay(folder, dash.log, args.speed)
 
     dash = Dashboard(start_run, page="automind.html", metrics=lambda: dashboard_metrics(dash, settings))
-    dash.default_request = ""
+    problem_file = factory_dir / "problem.md"
+    dash.default_request = problem_file.read_text(encoding="utf-8").strip() if problem_file.is_file() else ""
     server = open_dashboard(dash, args)
     if server is None:
         return 1
@@ -415,7 +441,10 @@ def main(argv: list[str] | None = None) -> int:
     change.add_argument("text", help="what should change")
     change.set_defaults(handler=cmd_change_request)
 
-    replay_cmd = sub.add_parser("replay", help="replay a finished run")
+    replay_cmd = sub.add_parser("replay", help="replay a finished run",
+                                description="Replay a finished run. With --ui the page reads the spec, tasks, "
+                                            "reviews and report from the repo's current .factory/ folder, so "
+                                            "replaying an older runs/<id>/ snapshot shows the latest run's files.")
     replay_cmd.add_argument("dir", help="a run folder (<repo>/.factory/runs/<id>), <repo>/.factory or the repo")
     replay_cmd.add_argument("--ui", action="store_true", help="replay in the dashboard")
     replay_cmd.add_argument("--speed", type=positive_float, default=1.0, help="replay speed (more than 0)")

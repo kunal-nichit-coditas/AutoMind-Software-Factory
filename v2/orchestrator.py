@@ -62,14 +62,16 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
     if hasattr(reporter, "attach"):
         reporter.attach(run)  # the reporter reads this run's event log
     record = RunRecord(problem)
-    inbox = ChangeInbox(run, change_url or settings.inbox.poll_url)  # open from the start: CRs may come early
-    if on_run_created is not None:
-        on_run_created(run, inbox)
 
     with _crash_guard(run, record, reporter):
+        inbox = ChangeInbox(run, change_url or settings.inbox.poll_url)  # open from the start: CRs may come early
+        if on_run_created is not None:
+            on_run_created(run, inbox)
+
         # --- Phase 1: an integration branch from the default branch; main is never touched -------
         record.default = default_branch(run.repo)
         start_branch(run.repo, run.integration_branch, record.default)
+        run.save("problem.md", problem)  # the run's input, next to its outputs (replay shows it too)
         git(["rm", "--cached", "-q", "--ignore-unmatch", EVENT_LOG], run.repo)  # the live log is never tracked
         exclude_locally(run.repo, [EVENT_LOG, *TOOL_CACHES])  # nor are the caches Scout's baseline leaves
 

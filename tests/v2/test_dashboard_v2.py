@@ -158,8 +158,22 @@ def test_v2_files_are_read_from_dot_factory_only(live):
     url = serve(d)
     assert json.loads(get(url + "/api/file?path=02-spec.md")[1])["content"] == "# Spec\n"
     assert get(url + "/api/file?path=../calc.py")[0] == 400
-    run.save("aider/proxy.env", "OPENAI_API_KEY=via-proxy\n")
-    assert get(url + "/api/file?path=aider/proxy.env")[0] == 403  # env files are never served
+    for name in ("aider/proxy.env", ".env", ".ENV", ".env.local", "keys.Env"):
+        run.save(name, "OPENAI_API_KEY=via-proxy\n")
+        assert get(url + "/api/file?path=" + name)[0] == 403, name  # env files are never served
+
+
+def test_oversized_post_body_is_413(live):
+    d, run = live
+    url = serve(d)
+    big = json.dumps({"text": "x" * (dashboard.MAX_BODY_BYTES + 10)}).encode("utf-8")
+    try:
+        status, body = post(url + "/api/change-request", None, raw=big)
+    except (ConnectionError, urllib.error.URLError):  # the server may close before the client finished sending
+        status, body = 413, {}
+    assert status == 413
+    assert not (run.factory_dir / "inbox" / "CR-1.md").exists()
+    assert get(url + "/api/metrics")[0] == 200  # the server keeps serving
 
 
 # ---------------------------------------------------------------- the command line
@@ -223,3 +237,42 @@ def test_replay_with_ui_serves_the_recorded_run(cli, tmp_path, monkeypatch):
     assert "mul" in seen["file?path=02-spec.md"]["content"]  # read from .factory/
     assert seen["metrics"]["status"] == "DONE"
     assert seen["late change request"] == 409  # a replay takes no change requests
+
+
+def test_fake_change_request_becomes_a_finished_task(cli, tmp_path, monkeypatch):
+    """The rehearsal: "Also add div(a, b)" posted as soon as the run exists → T02 "Add div" is done."""
+    real_run_v2 = automind.run_v2
+
+    def run_v2_posting_a_change_request(*args, on_run_created=None, **kwargs):
+        def created(run, inbox):
+            on_run_created(run, inbox)
+            inbox.submit(automind.FAKE_CHANGE_REQUEST, "dashboard")
+        return real_run_v2(*args, on_run_created=created, **kwargs)
+    monkeypatch.setattr(automind, "run_v2", run_v2_posting_a_change_request)
+    opened, servers, seen = cli
+    assert automind.main(["run", "--fake", "--ui", "--no-browser", "--config", str(tmp_path / "none.toml")]) == 0
+    events = seen["events?since=0"]["events"]
+    types = [e["type"] for e in events]
+    assert types.index("change_request_applied") < types.index("task_started")
+    finished = {e["id"]: e["status"] for e in events if e["type"] == "task_finished"}
+    assert finished == {"T01": "done", "T02": "done"}
+    assert seen["metrics"]["status"] == "DONE" and seen["metrics"]["tasks"]["done"] == 2
+
+
+def test_ctrl_c_during_a_ui_run_reports_interrupted(cli, tmp_path, monkeypatch, capsys):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(automind, "run_v2", interrupted)
+    assert automind.main(["run", "--fake", "--ui", "--no-browser", "--config", str(tmp_path / "none.toml")]) == 130
+    assert automind.INTERRUPTED in capsys.readouterr().out
+    assert automind.main(["run", "--fake", "--config", str(tmp_path / "none.toml")]) == 130  # headless too
+
+
+def test_replay_shows_the_problem_statement(cli, tmp_path, monkeypatch):
+    assert automind.main(["run", "--fake", "--config", str(tmp_path / "none.toml")]) == 0
+    repo = tmp_path / "workspaces" / "fake-practice" / "pyrepo"
+    assert (repo / ".factory" / "problem.md").read_text(encoding="utf-8") == automind.FAKE_PROBLEM
+    opened, servers, seen = cli
+    monkeypatch.setattr("replay.time.sleep", lambda s: None)
+    automind.main(["replay", str(repo), "--ui", "--no-browser"])
+    assert seen["state"]["default_request"] == automind.FAKE_PROBLEM

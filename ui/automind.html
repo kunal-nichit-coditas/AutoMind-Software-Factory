@@ -693,6 +693,7 @@ function drawDetails(s) {
     candidates = taskFiles(t);
   } else if (selected.kind === "stage") {
     const st = STAGES.find((x) => x.id === selected.id);
+    if (!st) { selected = null; panel.hidden = true; return; }   // e.g. a mistyped #stage= link
     title = `Stage: ${st.name}`;
     candidates = [[st.file, st.file]];
     if (st.id === "spec") candidates.push(["codebase notes", "01-codebase.md"]);

@@ -34,6 +34,12 @@ MAX_BODY_BYTES = 64_000  # a POST body; change requests are the largest
 ANSWERS = {"approve_spec": ("approve", "edit", "stop"), "question": ("answered",)}
 
 
+def is_env_file(name: str) -> bool:
+    """`.env`, `.env.local`, `proxy.env`, ... (any case): files that may hold keys are never served."""
+    name = name.lower()
+    return name == ".env" or name.startswith(".env.") or name.endswith(".env")
+
+
 class Dashboard:
     """Shared state between the run thread and the web server threads."""
 
@@ -153,7 +159,9 @@ class Dashboard:
             path = files.safe_path(run_dir, rel_path)
         except ValueError as error:
             return 400, {"error": str(error)}
-        if path.name == ".env" or path.suffix == ".env":
+        if not path.resolve().is_relative_to(run_dir.resolve()):  # e.g. a symlink pointing out of the folder
+            return 400, {"error": f"path leaves the run folder: {rel_path}"}
+        if is_env_file(path.name):
             return 403, {"error": "environment files are never shown"}
         if not path.is_file():
             return 404, {"error": f"not found: {rel_path}"}
@@ -177,8 +185,8 @@ class Dashboard:
             return 409, {"error": "no run is in progress to take a change request"}
         try:
             return 202, {"id": self.inbox_submit(text)}
-        except OSError as error:
-            return 500, {"error": f"could not store the change request: {error}"}
+        except Exception as error:  # the page gets a JSON error instead of a dropped connection
+            return 500, {"error": f"could not store the change request: {type(error).__name__}: {error}"}
 
     def metrics(self) -> dict:
         """The run's progress numbers (v2); {} before a run is attached."""
