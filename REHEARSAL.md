@@ -1,0 +1,149 @@
+# Rehearsal and Saturday guide
+
+Run everything from the factory folder. Never open, print or commit `.env`.
+
+## A. One-time setup (15 min)
+
+```
+pip install -r requirements.txt                     # factory deps, Python 3.14
+uv tool install --python 3.12 aider-chat            # the coding node (needs Python 3.12)
+aider --version                                     # must print a version
+copy factory.example.toml factory.toml              # PowerShell/cmd; Git Bash: cp
+```
+
+Put the key in `.env` (next to `automind.py`, git-ignored), one line:
+
+```
+OPENWEIGHT_API_KEY=your-key-here
+```
+
+Edit `factory.toml`: set `[models.default]` `base_url` and `model` (all four roles use it unless you add
+`[models.scout|planner|coder|reviewer]` tables; keep `key_env = "OPENWEIGHT_API_KEY"`). The providers in the file
+(Groq, OpenRouter, Ollama) are examples only; use the endpoint and model id you were actually given.
+Open-weight models only. Check `git --version` and `gh auth status` work.
+
+Build the practice repos (deletes and recreates them):
+
+```
+python rehearsal/make_practice_repo.py
+```
+
+## B. Smoke test (2 min, no key, no network)
+
+```
+python automind.py run --fake --ui
+```
+
+Pass: the browser opens the dashboard, stages light up Scout to Deliver, tasks T01 and T02 end Done (a change
+request is injected by the script), the pill shows DONE and **Open REPORT.md** works. The page stays up after the run; press Ctrl+C in the terminal to end.
+
+## C. Full rehearsal (about 40 min)
+
+Terminal 1, the stand-in for the organisers' server:
+
+```
+python tools/mock_report_server.py
+```
+
+Open http://127.0.0.1:9900 (latest report per team, refreshes every 5 s). In `factory.toml` set
+`[report] url = "http://127.0.0.1:9900/report"` (leave `auth_header` blank; no `[commands]` overrides needed).
+
+Terminal 2, the run (use `practice-js` and the `-js` files for the Node repo, which also exercises the Potato standard):
+
+```
+python automind.py run --repo workspaces/practice-py --problem rehearsal/problem-py.md --ui
+```
+
+Dashboard: http://127.0.0.1:8765 (opens by itself; `--no-browser` stops that, `--port N` changes it).
+
+Timeline:
+
+| When | Do | Expect |
+|---|---|---|
+| T+0 | start the mock server, then the run | Scout reads the repo, baseline tests pass (6 py / 4 js) |
+| T+2 to 5 | watch Spec, Plan | `.factory/02-spec.md`, 3-5 tasks on the board |
+| about half the tasks done | send the change request (below) | CR banner; applied before the next task |
+| until done | watch tasks, PR links, reports | each task: branch, gates, review, merge |
+| end | open REPORT.md from the banner | status DONE or PARTIAL, ACs listed |
+
+Terminal 3, the change request (bash; use the `-js` file for practice-js):
+
+```
+python automind.py change-request --repo workspaces/practice-py "$(cat rehearsal/change-request-py.md)"
+```
+
+PowerShell:
+
+```
+python automind.py change-request --repo workspaces/practice-py (Get-Content rehearsal/change-request-py.md -Raw)
+```
+
+The dashboard form also works. Say "CR received" out loud in the demo: it must show in **Change requests**.
+
+What to watch:
+- Stage row and task board move; the metrics bar counts tokens, commits and tests.
+- **Decisions** feed: gate failures, retries, review verdicts. Human inputs box should stay empty.
+- Mock server page: a new report every `interval_s` (180 s) and on key events.
+- Stuck more than 10 min on one task: the Aider timeout (600 s) will end it; the task fails and the run continues.
+
+Where things end up (all inside the target repo, `workspaces/practice-py/`):
+- `.factory/REPORT.md`: final report. `.factory/01-codebase.md`, `02-spec.md`, `tasks.md`/`tasks.json`,
+  `reviews/`, `changes/CR-<n>.md`, `acceptance.md`: the handoffs.
+- `.factory/events.jsonl` and `.factory/runs/<id>/`: the event stream; `.factory/reports.jsonl`: every report sent.
+- Branch `automind/run-<date>` with one merged PR per task plus a final PR (local-only repos: `git log --graph`).
+- `mock_reports.jsonl` (factory folder): what the mock server received.
+
+Replay a finished run (no models):
+
+```
+python automind.py replay workspaces/practice-py --ui
+```
+
+Record: start/finish times, tokens in/out per role (metrics bar), tasks done/failed, number of reports. Reset with
+`python rehearsal/make_practice_repo.py`.
+
+Real model run: not yet done because no key was configured when this kit was written. Do Section C once with the
+real key before Saturday and note the timings here.
+
+## D. Saturday checklist
+
+Morning (once the protocol and endpoints are shared):
+1. In `factory.toml`: the organisers' endpoint(s) and model ids under `[models.*]` (`base_url` should end at `/v1`),
+   and the key in `.env`.
+2. Reporting protocol: edit `report_payload(m)` in `v2/reporter.py` (it receives the metrics dict and returns the
+   request body; currently it sends the metrics as they are). Set `[report] url`, `team`, and `auth_header` as
+   `"Header-Name: value"` if auth is needed. Test with the mock server first (change the mock only if you must).
+3. If you obtained the Sunset UI docs: fill the TODOs in `standards/sunset-ui.md` and set its `required_text`.
+4. Run the smoke test (B), then a quick `--repo workspaces/practice-js` run against the mock server.
+
+2-3 pm, when the repo is revealed:
+1. `python automind.py run --repo <github-url> --fork --problem <file|text|url> --ui`
+   (or `git clone <url> workspaces/<name>` and pass `--repo workspaces/<name>`; a clean `main` is required).
+2. Walk away. When the change request arrives, post it once:
+   `python automind.py change-request --repo workspaces/<name> "<text>"` (or the dashboard form, or drop a file into
+   `<repo>/.factory/inbox/`).
+3. **Never edit the repo by hand during the run**: every human input has to be reported. Only answer a BLOCKER
+   question if one appears (it is reported automatically).
+
+Recovery:
+- Crash or Ctrl+C: a `CRASHED` report is sent and REPORT.md written. Re-running the same command is safe: it starts
+  a new `automind/run-*` branch from the default branch (earlier run branches are left untouched).
+- Refusal "uncommitted changes": run `git stash -u` (or commit) in the repo, then rerun.
+- Refusal "on the factory branch automind/...": `git checkout main` (the default branch), then rerun.
+- Reports not arriving: see `.factory/reports.jsonl` and the Decisions feed (failures are logged, never fatal).
+- Show what happened afterwards: `python automind.py replay <repo> --ui`.
+- Deadline (150 min) reached: the factory stops starting tasks, accepts what is merged and reports `partial`.
+
+## E. What judges see
+
+| Criterion | Where it is visible |
+|---|---|
+| The feature works | Dashboard banner status and Accept stage (`.factory/acceptance.md`); merged task PRs; the repo's own tests in REPORT.md |
+| Code standards | Lint and standards gates in each task's Decisions; reviews in `.factory/reviews/`; applicable standards in REPORT.md |
+| Autonomy | Human inputs box (empty) and REPORT.md "human inputs"; no gates waiting for a person |
+| Clear handoffs | `.factory/01-codebase.md`, `02-spec.md`, `tasks.json`/`tasks.md`, `reviews/`, `changes/`, committed in git |
+| Tests its own work | Baseline counts at Scout, per-task test gate, final run in REPORT.md; "no new failures" rule |
+| Reads the codebase first | Scout is the first stage; `01-codebase.md` and `codebase.json` |
+| Tokens and time | Metrics bar (tokens per role, cost, elapsed), REPORT.md totals, `llm_usage` events |
+| Observability and gates | Stage row, task board, event stream, `reports.jsonl`, replay; gates run before the AI review |
+| Change request | Change requests panel, `changes/CR-<n>.md`, updated spec and task board |

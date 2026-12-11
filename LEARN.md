@@ -1,3 +1,78 @@
+# AutoMind v2: the factory on an existing codebase
+
+v1 (below) builds a new app from one sentence. v2 takes an **existing repo and a problem statement**, reads the code,
+implements the feature in small tasks, absorbs a change request mid-run and reports progress. Same rule of thumb:
+the LLM thinks, our Python code acts (git, tests, gates, counting, deciding).
+
+## The v2 cycle
+
+```
+ intake -> SCOUT -> SPEC -> PLAN -> [ per task: CODE (Aider) -> GATES -> REVIEW -> MERGE ] -> ACCEPT -> DELIVER
+                                        ^                                                       |
+                                        +-- CHANGE REQUEST: update spec, replan the rest <------+ (checked before every task)
+```
+
+## Stations and the handoff files (all in `<repo>/.factory/`, committed on the run branch)
+
+| Station | Module | Output |
+|---|---|---|
+| Scout (reads the codebase first, runs the baseline) | `v2/stations/scout.py` | `01-codebase.md`, `codebase.json` |
+| Spec | `v2/stations/spec2.py` | `02-spec.md` (acceptance criteria AC1...) |
+| Plan | `v2/stations/plan2.py` | `tasks.json`, `tasks.md` (max 8 small tasks) |
+| Task loop | `v2/taskloop.py` | per task: Aider log and message in `aider/`, `reviews/T01-1.md`, one PR |
+| Gates | `v2/stations/gates.py` | pass/fail text fed back to the coder |
+| Change | `v2/stations/change.py` | `changes/CR-<n>.md`, updated spec and tasks |
+| Accept | `v2/stations/accept.py` | `acceptance.md`; up to 2 follow-up tasks |
+| Deliver | `v2/stations/deliver.py` | `REPORT.md`, final PR |
+
+Work happens on `automind/run-<date>`; each task is a branch `automind/task-NN-<slug>` merged into it by a PR; the
+default branch is only touched by the final PR.
+
+## Gates
+
+- **Deterministic before AI**: protected paths are reverted, the diff must not be empty, lint, then tests, then the
+  standards gate. Only then does the reviewer model read the diff.
+- **Frozen tests**: in fix mode the coder may not edit existing tests to make a gate pass.
+- **Baseline-aware**: Scout records which tests already fail; a task fails only on new failures, and code tasks must
+  add or change a test (unless marked `no_test`). No runnable tests: gates are lint and review, reported as unavailable.
+- Failing gates loop back to the coder (max 3 attempts); then the task fails and the run continues (dependents are skipped).
+
+## Change requests
+
+Sent from the dashboard form, `automind.py change-request`, a file in `.factory/inbox/` or a polled URL. A running
+task finishes; the CR is applied before the next task: the spec is updated, done tasks are kept, pending ones are
+edited, cancelled or added. Everything is recorded in `changes/` and the events.
+
+## Standards pack
+
+`standards/*.md` hold rules (Potato login, Sunset UI). Scout detects which apply; the spec, plan, coder and reviewer
+prompts include them; the standards gate rejects a task that adds a banned dependency or text. See
+`standards/README.md`.
+
+## Observability
+
+- **Events**: one append-only `.factory/events.jsonl` (task, gate, PR, CR, human input, `llm_usage`, report events).
+- **Metrics**: derived only from events (`v2/metrics.py`): stage, tasks, commits, tests, tokens per role, cost, time.
+- **Usage proxy**: every model call, ours and Aider's, goes through a localhost proxy (`v2/usage_proxy.py`) that records
+  exact token counts.
+- **Reporter**: posts the metrics to `[report] url` on a timer and on key events (`v2/reporter.py`, payload shape in
+  `report_payload()`); copies in `.factory/reports.jsonl`; failures never stop the run.
+- **Dashboard and replay**: `--ui` shows stages, task board, metrics, CR form; `replay` re-plays a finished run with no models.
+
+## Security choices
+
+- API keys reach models only through the proxy: they are passed in the environment, never on a command line or in a file
+  that is committed, and error text is redacted.
+- `.env` and `.env.*` files are never staged or committed.
+- Protected paths (`.factory/`, `.github/`, lockfiles, test-runner config) are reverted if a task touches them.
+- The reporter's auth header is never written to `reports.jsonl` and is not forwarded on redirects.
+- The dashboard binds to localhost only and accepts only same-origin JSON posts.
+- Still: generated code runs on your machine, and there is no sandbox.
+
+Rehearse with [REHEARSAL.md](REHEARSAL.md). The v1 guide follows.
+
+---
+
 # Learn how a software factory works
 
 A software factory turns a request into working, tested software through a fixed chain of
