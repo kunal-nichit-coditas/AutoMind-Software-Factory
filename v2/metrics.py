@@ -83,6 +83,8 @@ def metrics(events: list[dict], settings: Settings, now: float, tasks: list[Task
 def _add_usage(tokens: dict, event: dict, settings: Settings) -> float:
     """Add one llm_usage event to the token totals; returns its cost in USD (unknown tokens count as 0)."""
     prompt, completion = event.get("prompt_tokens"), event.get("completion_tokens")
+    if event.get("usage_estimated"):
+        completion = event.get("completion_tokens_est", completion)
     if prompt is None or completion is None:
         return 0.0
     role = event.get("role", "?")

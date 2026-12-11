@@ -5,7 +5,7 @@ from pathlib import Path
 from events import EventLog
 from factory import HumanAsk
 from files import safe_path
-from llm import MAX_RETRIES, RETRY_WAIT_SECONDS, Ask, RateLimited
+from llm import MAX_RETRIES, RETRY_WAIT_SECONDS, Ask, Overloaded, RateLimited
 from v2.repo import git
 from v2.settings import Settings
 
@@ -69,8 +69,9 @@ class RunV2:
         for retry in range(1, MAX_RETRIES + 1):
             try:
                 return ask(station, system, prompt)
-            except RateLimited:
-                self.log.emit("decision", text=f"rate limited ({role}) → waiting {RETRY_WAIT_SECONDS}s "
+            except RateLimited as error:  # includes Overloaded
+                what = "model overloaded" if isinstance(error, Overloaded) else "rate limited"
+                self.log.emit("decision", text=f"{what} ({role}) → waiting {RETRY_WAIT_SECONDS}s "
                                                f"(retry {retry}/{MAX_RETRIES})")
                 self.sleep(RETRY_WAIT_SECONDS)
         return ask(station, system, prompt)  # last try; a RateLimited error now ends the run

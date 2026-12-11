@@ -50,6 +50,9 @@ def changed_files(repo: Path) -> list[str]:
     return paths
 
 
+MODEL_SETTINGS_FILE = "model-settings.yml"  # in .factory/aider/; Aider model settings (reasoning_tag)
+
+
 class AiderEngine:
     """Runs `aider` once per attempt, pointed at our usage proxy, never holding a real key."""
 
@@ -71,12 +74,17 @@ class AiderEngine:
                 "--chat-history-file", str(aider_dir / "chat.history.md"),
                 "--llm-history-file", str(aider_dir / "llm.history"),
                 "--no-restore-chat-history",
-                "--env-file", str(aider_dir / "proxy.env")]
+                "--env-file", str(aider_dir / "proxy.env"),
+                *(["--model-settings-file", str(aider_dir / MODEL_SETTINGS_FILE)] if coder.reasoning_tag else [])]
 
     def _write_proxy_env(self, run: RunV2) -> None:
         """Aider loads .env files from home, repo and cwd (override=True) and then --env-file last,
         so this file pins the endpoint to our proxy even if the target repo ships its own .env."""
         run.save("aider/proxy.env", f"OPENAI_API_BASE={self.proxy.url_for('coder')}\nOPENAI_API_KEY=via-proxy\n")
+        coder = self.settings.role("coder")
+        if coder.reasoning_tag:  # tell Aider to strip inline reasoning (`<thought>...`) before parsing edits
+            run.save(f"aider/{MODEL_SETTINGS_FILE}",
+                     f"- name: openai/{coder.model}\n  reasoning_tag: {coder.reasoning_tag}\n")
 
     @staticmethod
     def _exclude_aider_files(repo: Path) -> None:
@@ -93,7 +101,7 @@ class AiderEngine:
         """The full argv; starts with a bare `aider` that `edit` replaces by the resolved path."""
         coder = self.settings.role("coder")
         cmd = ["aider", *self._base_flags(Path(message_file).parent), "--edit-format", coder.edit_format,
-               "--no-stream", "--no-auto-commits", "--message-file", str(message_file)]
+               "--no-stream", "--timeout", str(coder.timeout_s), "--no-auto-commits", "--message-file", str(message_file)]
         for path in task.files_to_edit:
             cmd += ["--file", path]
         for path in task.files_to_read:

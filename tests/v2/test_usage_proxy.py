@@ -173,3 +173,76 @@ def test_url_for_before_start_raises():
     proxy = UsageProxy({}, EventLog(None, echo=False))
     with pytest.raises(RuntimeError, match="proxy not started"):
         proxy.url_for("coder")
+
+
+# -- open-weight hardening (Task 15) ------------------------------------------
+
+def test_ask_strips_inline_reasoning(setup):
+    upstream, log, proxy = setup
+    upstream.body = {"choices": [{"message": {"content": "<thought>x</thought>\nVERDICT: APPROVE"}}],
+                     "usage": {"prompt_tokens": 5, "completion_tokens": 9}}
+    assert make_role_ask(proxy, "coder", "m")("review", "s", "p") == "VERDICT: APPROVE"
+
+
+def test_ask_uses_role_timeout(setup):
+    _, _, proxy = setup
+    proxy.roles["coder"].timeout_s = 123
+    import v2.llm_roles as roles_module
+    seen = {}
+    real = roles_module.openai.OpenAI
+    roles_module.openai.OpenAI = lambda **kw: seen.update(kw) or real(**kw)
+    try:
+        make_role_ask(proxy, "coder", "m")
+    finally:
+        roles_module.openai.OpenAI = real
+    assert seen["timeout"] == 123
+
+
+def test_usage_estimated_when_completion_tokens_implausible(setup):
+    upstream, log, proxy = setup
+    upstream.body = {"choices": [{"message": {"content": "y" * 400}}],
+                     "usage": {"prompt_tokens": 5, "completion_tokens": 1}}
+    make_role_ask(proxy, "coder", "m")("s", "sys", "hi")
+    usage = [e for e in log.since(0) if e["type"] == "llm_usage"][0]
+    assert usage["completion_tokens"] == 1
+    assert usage["completion_tokens_est"] == 100 and usage["usage_estimated"] is True
+
+
+def test_usage_not_estimated_when_plausible(setup):
+    _, log, proxy = setup
+    make_role_ask(proxy, "coder", "m")("s", "sys", "hi")
+    usage = [e for e in log.since(0) if e["type"] == "llm_usage"][0]
+    assert "usage_estimated" not in usage
+
+
+def test_503_becomes_overloaded_then_succeeds(setup):
+    upstream, log, proxy = setup
+    ask = make_role_ask(proxy, "coder", "m")
+    upstream.status = 503
+    upstream.body = {"error": {"message": "high demand"}}
+    with pytest.raises(llm.Overloaded):
+        ask("plan", "s", "p")
+    upstream.status = 200
+    upstream.body = {"choices": [{"message": {"content": "fine"}}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+    assert ask("plan", "s", "p") == "fine"
+
+
+def test_400_is_not_retryable(setup):
+    import openai
+    upstream, _, proxy = setup
+    upstream.status = 400
+    upstream.body = {"error": {"message": "bad"}}
+    with pytest.raises(openai.BadRequestError):
+        make_role_ask(proxy, "coder", "m")("plan", "s", "p")
+
+
+def test_connection_error_becomes_overloaded():
+    log = EventLog(None, echo=False)
+    roles = {"coder": ModelRole(base_url="http://127.0.0.1:1/v1", model="m", key_env="K")}
+    proxy = UsageProxy(roles, log, key_lookup=lambda name: "k")  # upstream unreachable -> proxy answers 502
+    proxy.start()
+    try:
+        with pytest.raises(llm.Overloaded):
+            make_role_ask(proxy, "coder", "m")("plan", "s", "p")
+    finally:
+        proxy.stop()

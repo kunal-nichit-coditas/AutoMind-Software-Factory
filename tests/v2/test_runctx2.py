@@ -103,3 +103,20 @@ def test_deadline(tmp_path):
 ])
 def test_format_event(event, expected):
     assert format_event(event) == expected
+
+
+def test_overloaded_retried_with_visible_decision(tmp_path):
+    from llm import Overloaded
+    calls = []
+
+    def ask(station, system, prompt):
+        calls.append(1)
+        if len(calls) < 2:
+            raise Overloaded("503")
+        return "ok"
+
+    run = make(tmp_path, asks={"coder": ask})
+    run.sleep = lambda s: None
+    assert run.call("coder", "plan", "s", "p") == "ok"
+    texts = [e["text"] for e in run.log.since(0) if e["type"] == "decision"]
+    assert any(t.startswith("model overloaded (coder) → waiting") for t in texts)
