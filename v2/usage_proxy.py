@@ -1,10 +1,18 @@
-"""A local HTTP proxy between Aider/Ask and the model providers.
+"""A local HTTP proxy between the agents (Aider, our asks) and the model providers.
 
 Clients talk to http://127.0.0.1:<port>/<role>/v1/...; the proxy swaps in the real API key,
-forwards to the role's upstream, passes the answer back unchanged, and records token usage.
+forwards to the role's provider, passes the answer back, and records token usage.
+
+Provider failover: a role may have a chain of providers (primary first, then backups). When a
+provider runs out of quota or credits, or keeps failing, the proxy marks it unavailable and replays
+the same request on the next provider; the client only sees a slower success. A chain of one
+behaves exactly like a plain proxy (no proxy-side retries, every answer passed through).
 """
+import dataclasses
 import http.client
 import json
+import math
+import re
 import threading
 import time
 import urllib.error
@@ -16,16 +24,104 @@ import config
 from events import EventLog
 from v2.settings import ModelRole
 
-UPSTREAM_TIMEOUT_S = 600
 USER_AGENT = "AutoMind-Factory/2"  # urllib's default is rejected by some providers
+RETRY_STATUSES = (408, 500, 502, 503, 504)
+QUOTA_WORDS = ("per day", "per-day", "perday", "quota", "credits", "insufficient")
+LONG_RESET_S = 300  # a rate limit that resets later than this counts as exhausted
+MAX_RETRY_AFTER_S = 30  # longer waits are not worth it: switch instead
+RETRY_BUDGET_S = 45  # most time one provider may spend on one request before we switch
+COOLDOWN_S = 600  # a provider that kept failing (5xx, timeouts) is tried again after this
+
+
+def classify(status: int, headers, body_text: str) -> str:
+    """What to do with an upstream answer: "ok" | "retry" (same provider) | "switch" (next provider) | "fail".
+
+    "fail" means pass the answer to the client unchanged (e.g. 400 bad request).
+    """
+    error = _body_error(body_text)
+    if status == 200 and error is not None:  # OpenRouter reports some failures inside a 200 body
+        code = error.get("code")
+        status = int(code) if str(code).isdigit() else 503
+    if 200 <= status < 400:
+        return "ok"
+    if status == 402:
+        return "switch"
+    if status == 429:
+        return "switch" if _looks_exhausted(headers, body_text) else "retry"
+    if status in RETRY_STATUSES:
+        return "retry"
+    return "fail"
+
+
+def _looks_exhausted(headers, body_text: str) -> bool:
+    """A 429 that will not clear soon: a daily limit, a quota or credits, or a far-away reset time."""
+    text = body_text.lower()
+    if any(word in text for word in QUOTA_WORDS):
+        return True
+    if "resource_exhausted" in text and "quotafailure" in text:
+        return True
+    reset = reset_seconds(headers, body_text)
+    return reset is not None and reset > LONG_RESET_S
+
+
+def reset_seconds(headers, body_text: str = "") -> float | None:
+    """Seconds until the provider's limit resets, from retry-after / x-ratelimit-reset* / Gemini retryDelay."""
+    found = []
+    for name, value in _lower(headers).items():
+        if name == "retry-after" or name.startswith("x-ratelimit-reset"):
+            seconds = _duration(value)
+            if seconds is not None:
+                found.append(seconds)
+    delay = re.search(r'"retryDelay"\s*:\s*"([\d.]+)s"', body_text or "")
+    if delay:
+        found.append(float(delay.group(1)))
+    return max(found) if found else None
+
+
+def _duration(value: str) -> float | None:
+    """'12', '7.66s', '2m59.5s', '1h2m' or an epoch time (s or ms) -> seconds from now."""
+    value = str(value).strip()
+    try:
+        number = float(value)
+    except ValueError:
+        parts = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m(?!s))?(?:([\d.]+)s)?(?:([\d.]+)ms)?", value)
+        if not parts or not any(parts.groups()):
+            return None
+        h, m, s, ms = (float(g) if g else 0.0 for g in parts.groups())
+        return h * 3600 + m * 60 + s + ms / 1000
+    if number > 1e12:  # epoch milliseconds (OpenRouter)
+        return number / 1000 - time.time()
+    if number > 1e9:  # epoch seconds
+        return number - time.time()
+    return number
+
+
+def _lower(headers) -> dict[str, str]:
+    return {str(k).lower(): str(v) for k, v in (headers.items() if headers else [])}
+
+
+def _body_error(body_text: str) -> dict | None:
+    """The `error` object of a JSON body that has no answer in it, or None."""
+    parsed = _parse_json(body_text.encode() if isinstance(body_text, str) else body_text)
+    if isinstance(parsed, list) and parsed:  # Gemini sometimes wraps the error in a list
+        parsed = parsed[0]
+    if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict) and "choices" not in parsed:
+        return parsed["error"]
+    return None
 
 
 class UsageProxy:
-    def __init__(self, roles: dict[str, ModelRole], log: EventLog,
+    def __init__(self, roles: dict[str, ModelRole | list[ModelRole]], log: EventLog,
                  key_lookup: Callable[[str], str | None] = config.get_env):
-        self.roles = roles
+        self.chains = {role: _as_chain(role, value) for role, value in roles.items()}
+        self.roles = {role: chain[0] for role, chain in self.chains.items()}  # the primaries (back-compat)
         self.log = log
         self.key_lookup = key_lookup
+        self.retry_delays = (2, 5)  # backoff before the 1st and 2nd proxy-side retry
+        self._lock = threading.Lock()
+        self._down: dict[str, tuple[float, str]] = {}  # provider name -> (unavailable until, reason)
+        self._active = {role: chain[0].name for role, chain in self.chains.items()}
+        self._all_down_said: set[str] = set()
         self._server: ThreadingHTTPServer | None = None
 
     def start(self) -> None:
@@ -56,20 +152,22 @@ class UsageProxy:
             self._server.server_close()
             self._server = None
 
+    def client_timeout(self, role: str) -> float:
+        """How long a client should wait for one request: every provider in the chain may be tried."""
+        chain = self.chains.get(role) or []
+        if len(chain) <= 1:
+            return chain[0].timeout_s if chain else 600
+        return sum(p.timeout_s for p in chain) + RETRY_BUDGET_S * len(chain)
+
     # -- request handling ---------------------------------------------------
 
     def _forward(self, handler: BaseHTTPRequestHandler) -> None:
         parts = handler.path.split("/", 3)  # ["", role, "v1", rest]
-        role_name = parts[1] if len(parts) > 1 else ""
-        role = self.roles.get(role_name)
-        if role is None or len(parts) < 4 or parts[2] != "v1":
+        role = parts[1] if len(parts) > 1 else ""
+        chain = self.chains.get(role)
+        if chain is None or len(parts) < 4 or parts[2] != "v1":
             return self._reply(handler, 404, {"error": f"unknown role or path: {handler.path}"})
         counts_usage = "completions" in parts[3].split("?")[0]  # ignore e.g. GET /models
-
-        key = self.key_lookup(role.key_env)
-        if not key:
-            self._record_failure(counts_usage, role_name, None, 500, 0.0)
-            return self._reply(handler, 500, {"error": f"missing API key: set {role.key_env}"})
 
         raw_length = handler.headers.get("Content-Length")
         if raw_length is None and handler.headers.get("Transfer-Encoding"):
@@ -81,43 +179,145 @@ class UsageProxy:
         except ValueError:
             return self._reply(handler, 400, {"error": "bad Content-Length"})
         body = handler.rfile.read(length) if length else b""
-        request_json = _parse_json(body)
-        headers = {"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT}
-        if handler.headers.get("Content-Type"):
-            headers["Content-Type"] = handler.headers["Content-Type"]
-        url = f"{role.base_url.rstrip('/')}/{parts[3]}"
-        request = urllib.request.Request(url, data=body or None, headers=headers, method=handler.command)
+        request = {"method": handler.command, "path": parts[3], "body": body, "json": _parse_json(body),
+                   "content_type": handler.headers.get("Content-Type"), "counts_usage": counts_usage}
+
+        if len(chain) == 1:  # a single provider: forward once, pass everything through
+            status, data, content_type, _ = self._attempt(role, chain[0], request, retries=False)
+            return self._send(handler, status, data, content_type)
+
+        last = None
+        tried: set[str] = set()
+        while (provider := self._pick(role, tried)) is not None:
+            tried.add(provider.name)
+            status, data, content_type, verdict = self._attempt(role, provider, request, retries=counts_usage)
+            last = (status, data, content_type)
+            if verdict in ("ok", "fail") or not counts_usage:
+                with self._lock:
+                    self._all_down_said.discard(role)
+                return self._send(handler, status, data, content_type)
+        with self._lock:
+            say = role not in self._all_down_said
+            self._all_down_said.add(role)
+        if say:
+            self.log.emit("decision", text=f"all providers exhausted ({role})")
+        if last is None:  # everything was already marked unavailable: give the primary one more try
+            last = self._attempt(role, chain[0], request, retries=False)[:3]
+        return self._send(handler, *last)
+
+    def _pick(self, role: str, tried: set[str]) -> ModelRole | None:
+        """The first available provider of the role's chain not yet tried; announces a change of provider."""
+        chain = self.chains[role]
+        for index, provider in enumerate(chain):
+            if provider.name in tried:
+                continue
+            if index > 0 and not self.key_lookup(provider.key_env):
+                self._mark_down(provider, math.inf, f"key {provider.key_env} not set", skipped=True)
+                continue
+            with self._lock:
+                now = time.monotonic()
+                if self._down.get(provider.name, (0.0, ""))[0] > now:
+                    continue
+                previous = self._active[role]
+                self._active[role] = provider.name
+                down_until, why = self._down.get(previous, (0.0, ""))
+                reason = why if down_until > now else f"{provider.name} available again"
+            if previous != provider.name:
+                self.log.emit("decision", text=f"provider switch ({role}): {previous} → {provider.name} — {reason}")
+                self.log.emit("provider_switched", role=role, **{"from": previous, "to": provider.name}, reason=reason)
+            return provider
+        return None
+
+    def _mark_down(self, provider: ModelRole, seconds: float, reason: str, skipped: bool = False) -> None:
+        """Take a provider out of rotation for `seconds` (math.inf: for the rest of the run)."""
+        with self._lock:
+            already = self._down.get(provider.name, (0.0, ""))[0] > time.monotonic()
+            self._down[provider.name] = (time.monotonic() + seconds, reason)
+        if skipped and not already:
+            self.log.emit("decision", text=f"provider skipped: {provider.name} — {reason}")
+
+    def _attempt(self, role: str, provider: ModelRole, request: dict, retries: bool):
+        """Send the request to one provider, retrying short failures; returns (status, data, content_type, verdict).
+
+        A "switch" verdict has already taken the provider out of rotation.
+        """
+        key = self.key_lookup(provider.key_env)
+        if not key:
+            self._record_failure(request, role, provider, 500, 0.0)
+            data = json.dumps({"error": f"missing API key: set {provider.key_env}"}).encode()
+            if retries:
+                self._mark_down(provider, math.inf, f"key {provider.key_env} not set", skipped=True)
+            return 500, data, "application/json", "switch"
 
         started = time.monotonic()
+        for attempt in range(len(self.retry_delays) + 1):
+            status, data, content_type, headers, error = self._call(provider, key, request)
+            seconds = round(time.monotonic() - started, 2)
+            if status is None:  # never got an answer: connection refused, timed out, ...
+                self._record_failure(request, role, provider, 502, seconds)
+                status, content_type = 502, "application/json"
+                data = json.dumps({"error": f"upstream unreachable: {error}"}).encode()
+                verdict, text = "retry", ""
+                timed_out = isinstance(error, TimeoutError) or "timed out" in str(error)
+            else:
+                if request["counts_usage"]:
+                    self._record(role, provider, request["json"], data, status, seconds)
+                text = data.decode("utf-8", errors="replace")
+                verdict, timed_out = classify(status, headers, text), False
+            if not retries:
+                return status, data, content_type, verdict
+            if status in (401, 403) and provider is not self.chains[role][0]:
+                self._mark_down(provider, math.inf, f"HTTP {status} (bad key?): {provider.name} disabled for this run")
+                return status, data, content_type, "switch"
+            if verdict in ("ok", "fail"):
+                return status, data, content_type, verdict
+            reset = reset_seconds(headers, text)
+            if verdict == "switch":  # out of quota or credits: back only after the reset, if we know it
+                self._mark_down(provider, reset if reset is not None else math.inf, f"HTTP {status}: {_short(data)}")
+                return status, data, content_type, "switch"
+            # retry-class: wait and try the same provider again while the time budget allows
+            delay = self.retry_delays[attempt] if attempt < len(self.retry_delays) else None
+            if delay is not None and reset is not None and reset <= MAX_RETRY_AFTER_S:
+                delay = max(0.0, reset)  # honour a short retry-after
+            too_long = reset is not None and reset > MAX_RETRY_AFTER_S
+            if delay is None or too_long or timed_out or time.monotonic() - started + delay > RETRY_BUDGET_S:
+                why = "timed out" if timed_out else f"HTTP {status}"
+                self._mark_down(provider, reset if too_long else COOLDOWN_S,
+                                f"{why} after {attempt + 1} tries: {_short(data)}")
+                return status, data, content_type, "switch"
+            time.sleep(delay)
+        raise AssertionError("unreachable: the last try always returns")
+
+    def _call(self, provider: ModelRole, key: str, request: dict):
+        """One upstream HTTP call: (status, data, content_type, headers, None) or (None, ..., error)."""
+        body = request["body"]
+        payload = request["json"]
+        if isinstance(payload, dict) and payload.get("model") not in (None, provider.model):
+            body = json.dumps({**payload, "model": provider.model}).encode()  # the backup's own model name
+        headers = {"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT}
+        if request["content_type"]:
+            headers["Content-Type"] = request["content_type"]
+        url = f"{provider.base_url.rstrip('/')}/{request['path']}"
+        upstream = urllib.request.Request(url, data=body or None, headers=headers, method=request["method"])
         try:
             try:
-                with urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT_S) as response:
-                    status, data, content_type = response.status, response.read(), response.headers.get("Content-Type")
+                with urllib.request.urlopen(upstream, timeout=provider.timeout_s) as response:
+                    return response.status, response.read(), response.headers.get("Content-Type"), response.headers, None
             except urllib.error.HTTPError as error:
-                status, data, content_type = error.code, error.read(), error.headers.get("Content-Type")
+                return error.code, error.read(), error.headers.get("Content-Type"), error.headers, None
         except (OSError, http.client.HTTPException) as error:
-            seconds = round(time.monotonic() - started, 2)
-            self._record_failure(counts_usage, role_name, request_json, 502, seconds)
-            return self._reply(handler, 502, {"error": f"upstream unreachable: {error}"})
-        seconds = round(time.monotonic() - started, 2)
+            return None, b"", None, {}, error
 
-        if counts_usage:
-            self._record(role_name, request_json, data, status, seconds)
-        handler.send_response(status)
-        handler.send_header("Content-Type", content_type or "application/json")
-        handler.send_header("Content-Length", str(len(data)))
-        handler.end_headers()
-        handler.wfile.write(data)
-
-    def _record_failure(self, counts_usage: bool, role: str, request_json, status: int, seconds: float) -> None:
+    def _record_failure(self, request: dict, role: str, provider: ModelRole, status: int, seconds: float) -> None:
         """A call that never got an upstream answer: still visible as an llm_usage event."""
-        if not counts_usage:
+        if not request["counts_usage"]:
             return
-        model = request_json.get("model") if isinstance(request_json, dict) else None
-        self.log.emit("llm_usage", role=role, model=model, status=status, seconds=seconds,
-                      prompt_tokens=None, completion_tokens=None)
+        payload = request["json"]
+        model = payload.get("model") if isinstance(payload, dict) else None
+        self.log.emit("llm_usage", role=role, provider=provider.name, model=model, status=status,
+                      seconds=seconds, prompt_tokens=None, completion_tokens=None)
 
-    def _record(self, role: str, request_json, data: bytes, status: int, seconds: float) -> None:
+    def _record(self, role: str, provider: ModelRole, request_json, data: bytes, status: int, seconds: float) -> None:
         """Emit one llm_usage event; tokens are None when unknown (errors, streaming)."""
         response_json = _parse_json(data)
         usage = response_json.get("usage") if isinstance(response_json, dict) else None
@@ -133,20 +333,38 @@ class UsageProxy:
             if isinstance(completion, int) and completion < 5 and len(content) > 200:
                 extra = {"completion_tokens_est": len(content) // 4, "usage_estimated": True}
         self.log.emit(
-            "llm_usage", role=role, model=model, status=status, seconds=seconds,
+            "llm_usage", role=role, provider=provider.name, model=model, status=status, seconds=seconds,
             prompt_tokens=usage.get("prompt_tokens") if counted else None,
             completion_tokens=usage.get("completion_tokens") if counted else None,
             **extra,
         )
 
     @staticmethod
-    def _reply(handler: BaseHTTPRequestHandler, status: int, payload: dict) -> None:
-        data = json.dumps(payload).encode()
+    def _send(handler: BaseHTTPRequestHandler, status: int, data: bytes, content_type: str | None) -> None:
         handler.send_response(status)
-        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Type", content_type or "application/json")
         handler.send_header("Content-Length", str(len(data)))
         handler.end_headers()
         handler.wfile.write(data)
+
+    @classmethod
+    def _reply(cls, handler: BaseHTTPRequestHandler, status: int, payload: dict) -> None:
+        cls._send(handler, status, json.dumps(payload).encode(), "application/json")
+
+
+def _as_chain(role: str, value) -> list[ModelRole]:
+    """A role's providers as a non-empty list; unnamed ones are named after the role."""
+    chain = list(value) if isinstance(value, (list, tuple)) else [value]
+    if not chain:
+        raise ValueError(f"role '{role}' has no provider")
+    return [p if p.name else dataclasses.replace(p, name=role) for p in chain]
+
+
+def _short(data: bytes) -> str:
+    """The provider's error message, cut short for an event line."""
+    error = _body_error(data.decode("utf-8", errors="replace"))
+    text = str(error.get("message", "")) if error else data.decode("utf-8", errors="replace")
+    return " ".join(text.split())[:160] or "no details"
 
 
 def _reply_content(response_json) -> str:

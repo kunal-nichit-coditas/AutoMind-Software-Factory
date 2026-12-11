@@ -117,7 +117,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
 
     def execute(human, on_run_created) -> str:
-        proxy = UsageProxy({role: settings.role(role) for role in ROLES}, events.EventLog(None, echo=False))
+        proxy = UsageProxy({role: settings.chain(role) for role in ROLES}, events.EventLog(None, echo=False))
         proxy.start()
         try:
             asks = {role: make_role_ask(proxy, role, settings.role(role).model) for role in ROLES}

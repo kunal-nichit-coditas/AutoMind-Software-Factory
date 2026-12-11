@@ -136,6 +136,25 @@ reply) and emits inline `<thought>` text, which the factory strips from every ro
 (also passed to Aider as `--timeout`). For Aider the factory writes `.factory/aider/model-settings.yml` (`reasoning_tag`) and passes `--model-settings-file`,
 so Aider strips the tag itself. Upstream 5xx/timeout errors are retried like rate limits.
 
+### Backup providers (failover)
+
+A free tier can run out mid-run. Add `[providers.*]` blocks and `fallbacks = [...]` to a role (see the commented
+examples in `factory.example.toml`; keys go in `.env`, e.g. `GROQ_API_KEY=...`). The usage proxy then switches on its
+own: 402, a 429 that mentions a daily limit/quota/credits, or 5xx/timeouts that persist after two retries move the role to
+the next provider and replay the same request; Aider and the role prompts just see a slower answer. A fallback with no
+key set, or one that answers 401/403, is skipped for the rest of the run.
+
+How a switch shows up:
+- Terminal and dashboard decision feed: `provider switch (coder): gemma → groq — HTTP 402: ...` (and
+  `all providers exhausted (coder)` if every backup is gone; then the usual rate-limit handling applies).
+- Event log: a `provider_switched` event; every `llm_usage` event names its `provider`.
+- Central report: `providers` (the active provider per role) and `provider_switches`.
+- `REPORT.md`: a "Model providers" section listing every switch with its reason.
+
+To check the switching without spending quota, run `python -m pytest -q tests/v2/test_failover.py`: it simulates
+Groq, OpenRouter, Gemini and Ollama quota answers on local fake servers. (A wrong model name is a 400 and is passed
+through on purpose, so it does not trigger a switch.)
+
 ### Rehearsal results (fill in)
 
 | Date | Model | Wall time | Tokens in/out | Tasks done/failed | CR applied? | Reports sent | Notes |

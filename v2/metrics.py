@@ -25,6 +25,8 @@ def metrics(events: list[dict], settings: Settings, now: float, tasks: list[Task
     cost = 0.0
     human_inputs: list[dict] = []
     change_requests: dict[str, dict] = {}
+    providers = {role: model.name or role for role, model in settings.models.items()}  # role -> active provider
+    provider_switches: list[dict] = []
 
     for event in events:
         kind = event.get("type")
@@ -55,6 +57,11 @@ def metrics(events: list[dict], settings: Settings, now: float, tasks: list[Task
             change_requests.setdefault(event.get("id"), {"id": event.get("id"), "applied": False})["applied"] = True
         elif kind == "llm_usage":
             cost += _add_usage(tokens, event, settings)
+            if event.get("provider") and event.get("status") == 200:
+                providers[event.get("role", "?")] = event["provider"]
+        elif kind == "provider_switched":
+            providers[event.get("role", "?")] = event.get("to")
+            provider_switches.append({k: event.get(k) for k in ("role", "from", "to", "reason", "t")})
 
     for task in tasks or []:  # tasks.json knows pending tasks; events know the latest status of the others
         task_status.setdefault(task.id, task.status)
@@ -75,6 +82,8 @@ def metrics(events: list[dict], settings: Settings, now: float, tasks: list[Task
         "elapsed_s": round(now - events[0]["t"], 1) if events else 0.0,
         "human_inputs": human_inputs,
         "change_requests": list(change_requests.values()),
+        "providers": providers,
+        "provider_switches": provider_switches,
         "last_event": {"type": last.get("type"), "i": last.get("i")} if last else None,
         "updated_at": now,
     }
@@ -94,8 +103,10 @@ def _add_usage(tokens: dict, event: dict, settings: Settings) -> float:
     tokens["prompt"] += prompt
     tokens["completion"] += completion
     tokens["total"] += prompt + completion
-    try:
-        model = settings.role(role)
-    except KeyError:
-        return 0.0
+    model = settings.providers.get(event.get("provider") or "")  # prices follow the provider that answered
+    if model is None:
+        try:
+            model = settings.role(role)
+        except KeyError:
+            return 0.0
     return (prompt * model.price_in_per_m + completion * model.price_out_per_m) / 1_000_000

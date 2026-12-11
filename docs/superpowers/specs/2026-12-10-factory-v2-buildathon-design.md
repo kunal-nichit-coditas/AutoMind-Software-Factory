@@ -195,6 +195,33 @@ install = ""  ; test = ""  ; lint = ""
 - `tools/mock_report_server.py` + a rehearsal checklist (`REHEARSAL.md`) timing a full run.
 - Recorded rehearsal run for replay.
 
+### 5.7 Provider failover
+
+The user's rule (2026-12-11): a provider running out of tokens or quota must not stop a hands-off run.
+Failover lives in the usage proxy, so every client (role asks and any coding engine) benefits.
+
+- Config: named `[providers.<name>]` blocks (same fields as a model role); a role says `provider = "<name>"`
+  and `fallbacks = [...]` (inline roles still work). `Settings.chain(role)` = primary + fallbacks;
+  `Settings.role(role)` stays the primary.
+- One pure function `classify(status, headers, body) -> ok | retry | switch | fail`:
+  switch = 402, or 429 mentioning per-day/quota/credits/insufficient, Gemini RESOURCE_EXHAUSTED + QuotaFailure,
+  or a reset > 300 s; retry = other 429, 408, 500, 502, 503, 504 (and connection errors); fail = other 4xx,
+  passed through. OpenRouter's 200-with-`error` is classified by its `code`.
+- Retry-class: at most 2 proxy-side retries (2 s, 5 s; a retry-after <= 30 s is honoured) within a 45 s budget per
+  provider, then switch; a timeout switches at once (it already used the provider's whole `timeout_s`).
+  401/403 on a fallback and a fallback without its key disable it for the run.
+- On switch: the provider is out of rotation until its reset (if known), else for the run (quota) or 10 min
+  (failing); `decision` + `provider_switched{role, from, to, reason}` events; the same request is replayed on the
+  next provider. All exhausted: the last answer is passed through (normal rate-limit handling) plus
+  `decision "all providers exhausted (<role>)"`. A recovered primary is used again (switch event "available again").
+- The upstream call uses the active provider's `timeout_s`; clients wait for the whole chain.
+- `llm_usage` names its `provider`; cost uses that provider's prices. Metrics/report: `providers`,
+  `provider_switches`; REPORT.md lists the switches. A chain of one behaves exactly as before (no proxy retries).
+
+### 5.8 Multiple coding engines
+
+Placeholder: Aider, OpenCode and Goose behind `CodeEngine` with fallback (Task 17).
+
 ## 6. Decided by the user
 - Approach B (our orchestrator + Aider as coding node).
 - Prior work allowed; build and rehearse before Saturday.

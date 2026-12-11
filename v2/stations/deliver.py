@@ -26,24 +26,29 @@ def _cell(text) -> str:
     return str(text).replace("|", "\\|").replace("\n", " ")
 
 
-def _tokens_by_role(run: RunV2) -> dict[str, list[int]]:
-    """role -> [calls, prompt tokens, completion tokens], from the llm_usage events."""
-    totals: dict[str, list[int]] = {}
+def _tokens_by_role(run: RunV2) -> dict[str, list]:
+    """role -> [calls, prompt tokens, completion tokens, cost], from the llm_usage events."""
+    totals: dict[str, list] = {}
     for event in run.log.since(0):
         if event["type"] == "llm_usage":
-            row = totals.setdefault(str(event.get("role") or "?"), [0, 0, 0])
+            role = str(event.get("role") or "?")
+            row = totals.setdefault(role, [0, 0, 0, 0.0])
+            tokens_in, tokens_out = event.get("prompt_tokens") or 0, event.get("completion_tokens") or 0
             row[0] += 1
-            row[1] += event.get("prompt_tokens") or 0
-            row[2] += event.get("completion_tokens") or 0
+            row[1] += tokens_in
+            row[2] += tokens_out
+            row[3] += _cost(run, role, event.get("provider"), tokens_in, tokens_out)
     return totals
 
 
-def _cost(run: RunV2, role: str, tokens_in: int, tokens_out: int) -> float:
-    """Estimated cost from the price table in factory.toml (0 when the role has no prices)."""
-    try:
-        model = run.settings.role(role)
-    except KeyError:
-        return 0.0
+def _cost(run: RunV2, role: str, provider: str | None, tokens_in: int, tokens_out: int) -> float:
+    """Estimated cost from the price table in factory.toml: the answering provider's prices, else the role's."""
+    model = run.settings.providers.get(provider or "")
+    if model is None:
+        try:
+            model = run.settings.role(role)
+        except KeyError:
+            return 0.0
     return (tokens_in * model.price_in_per_m + tokens_out * model.price_out_per_m) / 1_000_000
 
 
@@ -99,11 +104,16 @@ def build_report(run: RunV2, status: str, problem: str, spec: str, tasks: list[T
     lines += ["## Tokens and cost", "", "| Role | Calls | Tokens in | Tokens out | Est. cost (USD) |",
               "| --- | --- | --- | --- | --- |"]
     total_cost = 0.0
-    for role, (calls, tokens_in, tokens_out) in sorted(_tokens_by_role(run).items()):
-        cost = _cost(run, role, tokens_in, tokens_out)
+    for role, (calls, tokens_in, tokens_out, cost) in sorted(_tokens_by_role(run).items()):
         total_cost += cost
         lines.append(f"| {role} | {calls} | {tokens_in} | {tokens_out} | {cost:.4f} |")
     lines += ["", f"Total estimated cost: {total_cost:.4f} USD", ""]
+
+    switches = [e for e in events if e["type"] == "provider_switched"]
+    lines += ["## Model providers", ""]
+    lines += [f"- {e.get('role')}: {e.get('from')} → {e.get('to')} ({_cell(e.get('reason', ''))})"
+              for e in switches] or ["- no provider switches (every call used the primary)"]
+    lines.append("")
 
     links = [e.get("url") for e in events if e["type"] == "pr" and e.get("url")]
     lines += ["## Pull requests", ""] + ([f"- {url}" for url in links] or ["- none (local merges)"])

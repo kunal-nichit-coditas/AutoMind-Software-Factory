@@ -27,8 +27,7 @@ def strip_reasoning(text: str) -> str:
 
 def make_role_ask(proxy: UsageProxy, role: str, model: str) -> llm.Ask:
     # The real key lives in the proxy; the client key is a dummy. No silent retries (see llm.py).
-    settings = proxy.roles.get(role)
-    timeout = settings.timeout_s if settings else 600
+    timeout = proxy.client_timeout(role)  # covers the backups the proxy may switch to
     client = openai.OpenAI(base_url=proxy.url_for(role), api_key="via-proxy", max_retries=0, timeout=timeout)
 
     def ask(station: str, system: str, prompt: str) -> str:
