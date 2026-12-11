@@ -213,3 +213,36 @@ def test_usage_not_estimated_when_plausible(setup):
     make_role_ask(proxy, "coder", "m")("s", "sys", "hi")
     usage = [e for e in log.since(0) if e["type"] == "llm_usage"][0]
     assert "usage_estimated" not in usage
+
+
+def test_503_becomes_overloaded_then_succeeds(setup):
+    upstream, log, proxy = setup
+    ask = make_role_ask(proxy, "coder", "m")
+    upstream.status = 503
+    upstream.body = {"error": {"message": "high demand"}}
+    with pytest.raises(llm.Overloaded):
+        ask("plan", "s", "p")
+    upstream.status = 200
+    upstream.body = {"choices": [{"message": {"content": "fine"}}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+    assert ask("plan", "s", "p") == "fine"
+
+
+def test_400_is_not_retryable(setup):
+    import openai
+    upstream, _, proxy = setup
+    upstream.status = 400
+    upstream.body = {"error": {"message": "bad"}}
+    with pytest.raises(openai.BadRequestError):
+        make_role_ask(proxy, "coder", "m")("plan", "s", "p")
+
+
+def test_connection_error_becomes_overloaded():
+    log = EventLog(None, echo=False)
+    roles = {"coder": ModelRole(base_url="http://127.0.0.1:1/v1", model="m", key_env="K")}
+    proxy = UsageProxy(roles, log, key_lookup=lambda name: "k")  # upstream unreachable -> proxy answers 502
+    proxy.start()
+    try:
+        with pytest.raises(llm.Overloaded):
+            make_role_ask(proxy, "coder", "m")("plan", "s", "p")
+    finally:
+        proxy.stop()

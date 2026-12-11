@@ -20,6 +20,10 @@ class RateLimited(Exception):
     """The provider said "too many requests". Run.call_llm waits, logs it and retries."""
 
 
+class Overloaded(RateLimited):
+    """The provider is overloaded or unreachable (5xx, timeout, connection error); also worth waiting and retrying."""
+
+
 def make_gemini_ask() -> Ask:
     """Build an `Ask` backed by Gemini's OpenAI-compatible endpoint."""
     try:

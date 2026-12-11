@@ -6,6 +6,7 @@ import openai
 import llm
 from v2.usage_proxy import UsageProxy
 
+OVERLOAD_STATUSES = (500, 502, 503, 504)
 REASONING_TAGS = "think|thinking|thought|reasoning"
 _CLOSED_BLOCK = re.compile(rf"<({REASONING_TAGS})>.*?</\1>", re.IGNORECASE | re.DOTALL)
 _UNCLOSED_LEADING = re.compile(rf"\A\s*<({REASONING_TAGS})>.*?(?:\n\s*\n|\Z)", re.IGNORECASE | re.DOTALL)
@@ -36,6 +37,12 @@ def make_role_ask(proxy: UsageProxy, role: str, model: str) -> llm.Ask:
             response = client.chat.completions.create(model=model, messages=messages)
         except openai.RateLimitError:
             raise llm.RateLimited(f"rate limited ({role})") from None
+        except (openai.APITimeoutError, openai.APIConnectionError):
+            raise llm.Overloaded(f"model unreachable ({role})") from None
+        except openai.APIStatusError as error:
+            if error.status_code in OVERLOAD_STATUSES:
+                raise llm.Overloaded(f"model overloaded ({role}): HTTP {error.status_code}") from None
+            raise
         return strip_reasoning(response.choices[0].message.content or "")
 
     return ask

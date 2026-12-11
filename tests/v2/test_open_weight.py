@@ -49,7 +49,22 @@ def test_aider_command_passes_timeout():
     settings = Settings(models={"coder": ModelRole("http://x", "m", "K", timeout_s=900, reasoning_tag="thought")})
     cmd = AiderEngine(settings, StubProxy()).aider_command(make_task(), "msg.md")
     assert cmd[cmd.index("--timeout") + 1] == "900"
-    assert "--reasoning-tag" not in cmd  # aider 0.86.2 has no such CLI flag
+    assert cmd[cmd.index("--model-settings-file") + 1].replace("\\", "/").endswith("model-settings.yml")
+
+
+def test_no_model_settings_flag_without_reasoning_tag():
+    cmd = AiderEngine(Settings(models={"coder": ModelRole("http://x", "m", "K")}), StubProxy()).aider_command(
+        make_task(), "msg.md")
+    assert "--model-settings-file" not in cmd
+
+
+def test_model_settings_file_written(tmp_path):
+    from tests.v2.test_engine import make_python_repo, make_run
+    settings = Settings(models={"coder": ModelRole("http://x", "gemma-4-31b-it", "K", reasoning_tag="thought")})
+    run = make_run(make_python_repo(tmp_path), settings)
+    AiderEngine(settings, StubProxy())._write_proxy_env(run)
+    text = (run.factory_dir / "aider" / "model-settings.yml").read_text(encoding="utf-8")
+    assert text == "- name: openai/gemma-4-31b-it\n  reasoning_tag: thought\n"
 
 
 def test_metrics_use_estimate_when_flagged():

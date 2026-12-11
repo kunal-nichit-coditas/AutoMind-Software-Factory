@@ -133,7 +133,8 @@ timeout_s = 900
 
 Gemini models themselves are NOT allowed on Saturday; only open-weight ones. Gemma 4 is slow (about 30-100 s per
 reply) and emits inline `<thought>` text, which the factory strips from every role reply; `timeout_s` raises the request timeout
-(also passed to Aider as `--timeout`). Aider 0.86.2 has no `--reasoning-tag` CLI flag, so Aider's own replies are not stripped.
+(also passed to Aider as `--timeout`). For Aider the factory writes `.factory/aider/model-settings.yml` (`reasoning_tag`) and passes `--model-settings-file`,
+so Aider strips the tag itself. Upstream 5xx/timeout errors are retried like rate limits.
 
 ### Rehearsal results (fill in)
 
