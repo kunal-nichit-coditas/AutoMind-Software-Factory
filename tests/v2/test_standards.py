@@ -345,7 +345,9 @@ def test_report_without_standards_says_none(tmp_path):
 
 # ------------------------------------------------------------------ run ids
 
-def test_default_run_id_has_seconds_and_is_unique(tmp_path):
+def test_default_run_id_has_seconds_and_is_unique(tmp_path, monkeypatch):
+    import v2.runctx2 as runctx2
+    monkeypatch.setattr(runctx2, "_stamp", lambda: "20261211-221308")  # all three calls in the same second
     repo = make_python_repo(tmp_path)
     first = RunV2.create(repo, Settings(), {}, echo=False)
     assert len(first.run_id.split("-")[1]) == 6  # HHMMSS

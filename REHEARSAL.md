@@ -143,11 +143,14 @@ Gemini models themselves are NOT allowed on Saturday; only open-weight ones. Gem
 calls p50 49 s, p90 87 s, p95 93 s, max 151 s; hung requests never answered (they ran the full 900 s); 503 bursts
 lasted about 3 min; the primary came back after the (then fixed) 10-min cooldown.
 
-Timeouts are adaptive per provider: the proxy remembers the last 30 successful latencies and, once it has 5, uses
-`clamp(2 × p95, 60 s, timeout_s)` as the upstream timeout (for Gemma about 186 s). A change of more than 20 % shows as a
-decision, e.g. `timeout (gemma) now 186 s (p95 93 s × 2)`. `timeout_s` is the ceiling and the value used until 5
-answers are known. Aider's `--timeout` is the proxy's client timeout (the whole failover chain), so Aider never gives
-up before the proxy. `cooldown_s` (default 300 s) is per provider and applies to 5xx/timeouts only; quota and credit
+Timeouts are adaptive per role and provider (only for roles with backup providers; a single-provider role always
+uses `timeout_s`): the proxy remembers the last 30 successful latencies and, once it has 8, uses
+`clamp(max(2 × p95, 1.5 × slowest), 60 s, timeout_s)` as the upstream timeout (with the rehearsal's Gemma numbers, 1.5 × 151 s hits the 200 s ceiling).
+A request cut by that learned limit is retried once with the full `timeout_s` (decision `adaptive timeout too tight
+(coder/gemma) → retrying with 200 s`) before it counts as a failure, so a learned limit never takes a healthy provider
+down. A change of more than 20 % shows as a decision, e.g. `timeout (coder/gemma) now 186 s (p95 93 s, slowest 93 s)`.
+`timeout_s` is the ceiling. Aider's `--timeout` is the proxy's client timeout (the whole failover chain), so Aider never
+gives up before the proxy. `cooldown_s` (default 300 s) is per provider and applies to 5xx/timeouts only; quota and credit
 exhaustion keep their own rules (the reset time, at least 10 min for daily limits). For Aider the factory writes `.factory/aider/model-settings.yml` (`reasoning_tag`) and passes `--model-settings-file`,
 so Aider strips the tag itself. Upstream 5xx/timeout errors are retried like rate limits.
 

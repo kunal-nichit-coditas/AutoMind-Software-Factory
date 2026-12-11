@@ -38,10 +38,13 @@ COOLDOWN_S = 600  # quota-type exhaustion (credits, a daily limit) keeps a provi
 MIN_DOWN_S = 60  # a switched-away provider stays out at least this long, even with a shorter reset
 # Adaptive timeout: a hung request should not cost the full configured timeout once we know how fast a
 # provider usually answers. Rehearsal (Gemma): p50 49 s, p95 93 s, max 151 s; hung requests never answered.
-LATENCY_SAMPLES = 30  # successful completions remembered per provider
-MIN_SAMPLES = 5  # before this many, the configured timeout_s is used
-TIMEOUT_FACTOR = 2  # effective timeout = clamp(2 × p95, MIN_TIMEOUT_S, timeout_s)
+LATENCY_SAMPLES = 30  # successful completions remembered per (role, provider)
+MIN_SAMPLES = 8  # before this many, the configured timeout_s is used
+TIMEOUT_FACTOR = 2  # effective timeout = clamp(max(2 × p95, 1.5 × slowest), MIN_TIMEOUT_S, timeout_s)
+MAX_FACTOR = 1.5
 MIN_TIMEOUT_S = 60
+# A request cut by the adaptive limit is retried once with the full timeout_s before it counts as a failure,
+# so a learned limit can never take a healthy provider out of rotation. Single-provider roles always use timeout_s.
 ANNOUNCE_CHANGE = 0.2  # a change of the effective timeout by more than 20 % is logged as a decision
 
 
@@ -163,8 +166,8 @@ class UsageProxy:
         self._down: dict[str, tuple[float, str]] = {}  # provider name -> (unavailable until, reason)
         self._active = {role: chain[0].name for role, chain in self.chains.items()}
         self._all_down_said: set[str] = set()
-        self._latencies: dict[str, deque] = {}  # provider name -> recent successful completion seconds
-        self._announced: dict[str, float] = {}  # provider name -> the effective timeout last logged
+        self._latencies: dict[tuple[str, str], deque] = {}  # (role, provider) -> recent successful seconds
+        self._announced: dict[tuple[str, str], float] = {}  # (role, provider) -> the effective timeout last logged
         self._server: ThreadingHTTPServer | None = None
 
     def start(self) -> None:
@@ -204,35 +207,56 @@ class UsageProxy:
         chain = self.chains.get(role) or []
         if not chain:
             return DEFAULT_TIMEOUT_S
-        longest = [max(p.timeout_s, self.effective_timeout(p)) for p in chain]
+        longest = [max(p.timeout_s, self.effective_timeout(p, role)) for p in chain]
         if len(chain) == 1:
             return longest[0]
         return sum(longest) + RETRY_BUDGET_S * len(chain)
 
-    def effective_timeout(self, provider: ModelRole) -> float:
-        """The upstream timeout for one request: timeout_s until MIN_SAMPLES successes are known,
-        then 2 × p95 of the recent successful latencies, kept between MIN_TIMEOUT_S and timeout_s."""
+    def effective_timeout(self, provider: ModelRole, role: str) -> float:
+        """The upstream timeout for one of `role`'s requests to `provider`.
+
+        timeout_s for single-provider roles and until MIN_SAMPLES successes are known; then
+        max(2 × p95, 1.5 × the slowest recent success), kept between MIN_TIMEOUT_S and timeout_s.
+        """
+        if len(self.chains.get(role) or []) <= 1:
+            return provider.timeout_s
         with self._lock:
-            samples = sorted(self._latencies.get(provider.name, ()))
+            samples = sorted(self._latencies.get((role, provider.name), ()))
         if len(samples) < MIN_SAMPLES:
             return provider.timeout_s
-        p95 = _p95(samples)
-        return min(provider.timeout_s, max(MIN_TIMEOUT_S, TIMEOUT_FACTOR * p95))
+        learned = max(TIMEOUT_FACTOR * _p95(samples), MAX_FACTOR * samples[-1])
+        return min(provider.timeout_s, max(MIN_TIMEOUT_S, learned))
 
-    def _learn_latency(self, provider: ModelRole, seconds: float) -> None:
+    def _learn_latency(self, role: str, provider: ModelRole, seconds: float) -> None:
         """Remember one successful completion's latency; log when the effective timeout moves by > 20 %."""
+        key = (role, provider.name)
         with self._lock:
-            self._latencies.setdefault(provider.name, deque(maxlen=LATENCY_SAMPLES)).append(seconds)
-            samples = sorted(self._latencies[provider.name])
-        new = self.effective_timeout(provider)
+            self._latencies.setdefault(key, deque(maxlen=LATENCY_SAMPLES)).append(seconds)
+            samples = sorted(self._latencies[key])
+        new = self.effective_timeout(provider, role)
         with self._lock:
-            old = self._announced.get(provider.name, float(provider.timeout_s))
+            old = self._announced.get(key, float(provider.timeout_s))
             changed = abs(new - old) > ANNOUNCE_CHANGE * old
             if changed:
-                self._announced[provider.name] = new
+                self._announced[key] = new
         if changed:
-            self.log.emit("decision", text=f"timeout ({provider.name}) now {new:.0f} s "
-                                           f"(p95 {_p95(samples):.0f} s × {TIMEOUT_FACTOR})")
+            self.log.emit("decision", text=f"timeout ({role}/{provider.name}) now {new:.0f} s "
+                                           f"(p95 {_p95(samples):.0f} s, slowest {samples[-1]:.0f} s)")
+
+    def _call_adaptive(self, role: str, provider: ModelRole, key: str, request: dict):
+        """One upstream call under the adaptive limit. A timeout under a limit tighter than timeout_s is
+        retried once with the full timeout_s; a success (either way) teaches the limit its latency."""
+        limit = self.effective_timeout(provider, role)
+        started = time.monotonic()
+        result = self._call(provider, key, request, limit)
+        if result[0] is None and _timed_out(result[4]) and limit < provider.timeout_s:
+            self.log.emit("decision", text=f"adaptive timeout too tight ({role}/{provider.name}) → "
+                                           f"retrying with {provider.timeout_s} s")
+            started = time.monotonic()
+            result = self._call(provider, key, request, provider.timeout_s)
+        if result[0] == 200 and request["counts_usage"]:
+            self._learn_latency(role, provider, time.monotonic() - started)
+        return result
 
     # -- request handling ---------------------------------------------------
 
@@ -326,17 +350,14 @@ class UsageProxy:
 
         started = time.monotonic()
         for attempt in range(len(self.retry_delays) + 1):
-            call_started = time.monotonic()
-            status, data, content_type, headers, error = self._call(provider, key, request)
+            status, data, content_type, headers, error = self._call_adaptive(role, provider, key, request)
             seconds = round(time.monotonic() - started, 2)
-            if status == 200 and request["counts_usage"]:
-                self._learn_latency(provider, time.monotonic() - call_started)
             if status is None:  # never got an answer: connection refused, timed out, ...
                 self._record_failure(request, role, provider, 502, seconds)
                 status, content_type = 502, "application/json"
                 data = json.dumps({"error": f"upstream unreachable: {error}"}).encode()
                 verdict, text = "retry", ""
-                timed_out = isinstance(error, TimeoutError) or "timed out" in str(error)
+                timed_out = _timed_out(error)
             else:
                 if request["counts_usage"]:
                     self._record(role, provider, request["json"], data, status, seconds)  # the original reply
@@ -367,7 +388,7 @@ class UsageProxy:
             time.sleep(delay)
         raise AssertionError("unreachable: the last try always returns")
 
-    def _call(self, provider: ModelRole, key: str, request: dict):
+    def _call(self, provider: ModelRole, key: str, request: dict, timeout: float):
         """One upstream HTTP call: (status, data, content_type, headers, None) or (None, ..., error)."""
         body = request["body"]
         payload = request["json"]
@@ -380,7 +401,7 @@ class UsageProxy:
         upstream = urllib.request.Request(url, data=body or None, headers=headers, method=request["method"])
         try:
             try:
-                with urllib.request.urlopen(upstream, timeout=self.effective_timeout(provider)) as response:
+                with urllib.request.urlopen(upstream, timeout=timeout) as response:
                     return response.status, response.read(), response.headers.get("Content-Type"), response.headers, None
             except urllib.error.HTTPError as error:
                 return error.code, error.read(), error.headers.get("Content-Type"), error.headers, None
@@ -432,6 +453,10 @@ class UsageProxy:
     @classmethod
     def _reply(cls, handler: BaseHTTPRequestHandler, status: int, payload: dict) -> None:
         cls._send(handler, status, json.dumps(payload).encode(), "application/json")
+
+
+def _timed_out(error) -> bool:
+    return isinstance(error, TimeoutError) or "timed out" in str(error)
 
 
 def _p95(sorted_samples: list[float]) -> float:

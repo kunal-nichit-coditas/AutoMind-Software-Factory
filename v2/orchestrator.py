@@ -18,7 +18,7 @@ from llm import Ask
 from stations.s1_spec import blocker_question
 from v2.engine import CodeEngine
 from v2.inbox import ChangeInbox
-from v2.repo import GitError, GitHub, commit_paths, current_branch, default_branch, exclude_locally, git, start_branch
+from v2.repo import GitError, GitHub, clean_worktree, commit_paths, current_branch, default_branch, exclude_locally, git, start_branch
 from v2.runctx2 import RunV2
 from v2.settings import Settings
 from v2.standards import load_standards, mentions_marker, requested_terms, standards_dir
@@ -281,7 +281,11 @@ def _back_to_default(run: RunV2, record: RunRecord) -> None:
     try:
         if not record.default or git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], run.repo, check=False):
             return  # unknown default branch, or a merge in progress: leave the repo as it is
-        if current_branch(run.repo).startswith("automind/"):  # never commit onto the default branch
+        branch = current_branch(run.repo)
+        if branch.startswith("automind/task-"):  # the record belongs on the run branch, not the task's
+            _to_integration_keeping_factory(run)
+            branch = run.integration_branch
+        if branch.startswith("automind/"):  # never commit onto the default branch
             commit_paths(run.repo, [".factory"], "chore(factory): crashed run record")
         git(["checkout", record.default], run.repo)
     except (GitError, OSError) as error:
@@ -289,6 +293,19 @@ def _back_to_default(run: RunV2, record: RunRecord) -> None:
                                       f"→ recover with: git stash -u && git checkout {record.default}")
     except Exception:  # best effort: never hide the original crash
         pass
+
+
+def _to_integration_keeping_factory(run: RunV2) -> None:
+    """Leave a crashed task branch for the integration branch: the task's code is dropped, the
+    factory's uncommitted notes (`.factory/`) are carried over."""
+    changed = [p for p in git(["-c", "core.quotepath=false", "diff", "--name-only", "HEAD", "--", ".factory"],
+                              run.repo, check=False).splitlines() if (run.repo / p).is_file()]
+    notes = {p: (run.repo / p).read_bytes() for p in changed}
+    git(["checkout", "-f", run.integration_branch], run.repo)
+    clean_worktree(run.repo)  # untracked task files go too; `.factory/` stays
+    for path, data in notes.items():
+        (run.repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (run.repo / path).write_bytes(data)
 
 
 @contextmanager

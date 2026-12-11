@@ -29,8 +29,9 @@ price_out_per_m = 0.0       # USD per million output tokens
 # "per day"/"quota"/"credits", or a reset hours away), or keeps failing (5xx, timeouts after 2 retries),
 # the usage proxy switches the role to the next provider in `fallbacks` and replays the request.
 # A fallback whose key env var is not set is skipped. EXAMPLES: check model names and free tiers first.
-# Timeouts adapt per provider: after 5 successful answers the request timeout becomes clamp(2 × p95 of the last
-# 30 latencies, 60 s, timeout_s), so a hung request no longer costs the full timeout_s.
+# Timeouts adapt per role and provider (roles with fallbacks only): after 8 successful answers the request timeout
+# becomes clamp(max(2 × p95, 1.5 × slowest) of the last 30 latencies, 60 s, timeout_s); a request cut by it is retried
+# once with the full timeout_s. So a hung request no longer costs the full timeout_s, and a slow healthy one survives.
 #
 # [providers.gemma]           # Gemma 4 (open-weight) via the Gemini API key
 # base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"

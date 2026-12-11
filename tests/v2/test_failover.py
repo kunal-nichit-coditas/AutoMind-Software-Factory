@@ -478,44 +478,88 @@ def test_error_text_in_events_is_redacted():
 
 # -- adaptive timeout and per-provider cooldown (rehearsal: Gemma p95 93 s, hung requests ran 900 s) ------
 
-def test_effective_timeout_learns_from_successful_latencies():
+def two_providers(timeout_a=900, timeout_b=900):
+    """A coder chain of two providers (adaptive timeouts only apply to chains) and a single-provider scout."""
     log = EventLog(None, echo=False)
-    gemma = ModelRole("http://x", "m", "K", timeout_s=900, name="gemma")  # the rehearsal's setting
-    proxy = UsageProxy({"coder": [gemma]}, log, key_lookup=KEYS.get)
-    for seconds in (49, 40, 55, 87):
-        proxy._learn_latency(gemma, seconds)
-    assert proxy.effective_timeout(gemma) == 900  # fewer than 5 samples: the configured timeout
-    proxy._learn_latency(gemma, 93)
-    assert proxy.effective_timeout(gemma) == 186  # 2 × p95 (93 s): a hung request now costs 186 s, not 900 s
-    assert [e["text"] for e in of(log, "decision")] == ["timeout (gemma) now 186 s (p95 93 s × 2)"]
+    gemma = ModelRole("http://x", "m", "PRIMARY_KEY", timeout_s=timeout_a, name="gemma")
+    backup = ModelRole("http://y", "m", "BACKUP_KEY", timeout_s=timeout_b, name="backup")
+    proxy = UsageProxy({"coder": [gemma, backup], "planner": [gemma, backup], "scout": [gemma]}, log,
+                       key_lookup=KEYS.get)
+    return proxy, gemma, backup, log
+
+
+def test_effective_timeout_learns_from_successful_latencies():
+    proxy, gemma, _, log = two_providers()
+    for seconds in (49, 40, 55, 87, 60, 45, 70):
+        proxy._learn_latency("coder", gemma, seconds)
+    assert proxy.effective_timeout(gemma, "coder") == 900  # fewer than 8 samples: the configured timeout
+    proxy._learn_latency("coder", gemma, 93)
+    assert proxy.effective_timeout(gemma, "coder") == 186  # 2 × p95 (93 s) beats 1.5 × slowest (139.5 s)
+    assert [e["text"] for e in of(log, "decision")] == ["timeout (coder/gemma) now 186 s (p95 93 s, slowest 93 s)"]
     for _ in range(30):  # a fast spell: never below 60 s; the window keeps the last 30
-        proxy._learn_latency(gemma, 5)
-    assert proxy.effective_timeout(gemma) == 60
-    assert of(log, "decision")[-1]["text"] == "timeout (gemma) now 60 s (p95 5 s × 2)"
+        proxy._learn_latency("coder", gemma, 5)
+    assert proxy.effective_timeout(gemma, "coder") == 60
     for _ in range(30):  # a slow spell: never above timeout_s
-        proxy._learn_latency(gemma, 600)
-    assert proxy.effective_timeout(gemma) == 900
+        proxy._learn_latency("coder", gemma, 600)
+    assert proxy.effective_timeout(gemma, "coder") == 900
+
+
+def test_one_slow_outlier_widens_the_limit():
+    proxy, gemma, _, _ = two_providers()
+    for seconds in (30,) * 29 + (151,):  # p95 is 30 s, but one answer took 151 s
+        proxy._learn_latency("coder", gemma, seconds)
+    assert proxy.effective_timeout(gemma, "coder") == 151 * 1.5
+
+
+def test_latencies_are_kept_per_role():
+    proxy, gemma, _, _ = two_providers()
+    for _ in range(10):
+        proxy._learn_latency("planner", gemma, 10)  # short planner calls ...
+    assert proxy.effective_timeout(gemma, "planner") == 60
+    assert proxy.effective_timeout(gemma, "coder") == 900  # ... say nothing about the coder's long ones
+
+
+def test_single_provider_roles_always_use_timeout_s():
+    proxy, gemma, _, _ = two_providers()
+    for _ in range(10):
+        proxy._learn_latency("scout", gemma, 5)
+    assert proxy.effective_timeout(gemma, "scout") == 900
 
 
 def test_small_changes_are_not_announced():
-    log = EventLog(None, echo=False)
-    gemma = ModelRole("http://x", "m", "K", timeout_s=900, name="gemma")
-    proxy = UsageProxy({"coder": [gemma]}, log, key_lookup=KEYS.get)
-    for seconds in (90, 90, 90, 90, 90, 92, 95):  # 900 s → 180 s (logged), then 184 s, 190 s (within 20 %)
-        proxy._learn_latency(gemma, seconds)
+    proxy, gemma, _, log = two_providers()
+    for seconds in (90,) * 8 + (92, 95):  # 900 s → 180 s (logged), then 184 s, 190 s (within 20 %)
+        proxy._learn_latency("coder", gemma, seconds)
     assert len(of(log, "decision")) == 1
 
 
 def test_client_timeout_stays_above_the_sum_of_effective_timeouts():
-    log = EventLog(None, echo=False)
-    a = ModelRole("http://x", "m", "K", timeout_s=200, name="a")
-    b = ModelRole("http://y", "m", "K", timeout_s=900, name="b")
-    proxy = UsageProxy({"coder": [a, b], "planner": [a]}, log, key_lookup=KEYS.get)
-    for _ in range(5):
-        proxy._learn_latency(b, 50)
-    assert proxy.effective_timeout(b) == 100
-    assert proxy.client_timeout("coder") >= proxy.effective_timeout(a) + proxy.effective_timeout(b)
-    assert proxy.client_timeout("planner") >= proxy.effective_timeout(a)
+    proxy, gemma, backup, _ = two_providers(200, 900)
+    for _ in range(8):
+        proxy._learn_latency("coder", backup, 50)
+    assert proxy.effective_timeout(backup, "coder") == 100
+    assert proxy.client_timeout("coder") >= (proxy.effective_timeout(gemma, "coder")
+                                             + proxy.effective_timeout(backup, "coder"))
+    assert proxy.client_timeout("scout") == 200
+
+
+def test_early_short_calls_do_not_cut_a_slow_healthy_call(pair, monkeypatch):
+    """Short calls teach a tight limit; a slower (healthy) answer is cut by it, retried once with the
+    full timeout_s, succeeds, and teaches the limit. No failover, no provider marked down."""
+    import v2.usage_proxy as module
+    primary, backup, log, proxy = pair
+    monkeypatch.setattr(module, "MIN_TIMEOUT_S", 0.1)  # seconds instead of minutes
+    gemma = proxy.chains["coder"][0]
+    gemma.timeout_s = 5
+    for _ in range(8):
+        proxy._learn_latency("coder", gemma, 0.05)
+    assert proxy.effective_timeout(gemma, "coder") == 0.1
+    primary.delay = 0.5  # the "100 s coder call"
+    assert post(proxy)[0] == 200
+    assert len(primary.seen) == 2 and backup.seen == [] and of(log, "provider_switched") == []
+    assert "adaptive timeout too tight (coder/gemma) → retrying with 5 s" in [e["text"] for e in of(log, "decision")]
+    assert proxy.effective_timeout(gemma, "coder") >= 0.5 * 1.5  # the slow answer widened the limit
+    assert "gemma" not in proxy._down
 
 
 def test_upstream_call_uses_the_learned_timeout(pair, monkeypatch):
@@ -530,10 +574,9 @@ def test_upstream_call_uses_the_learned_timeout(pair, monkeypatch):
         return real(request, *args, **kwargs)
 
     monkeypatch.setattr(module.urllib.request, "urlopen", spy)
-    for _ in range(5):
-        post(proxy)  # five quick successes (well under a second each)
-    post(proxy)
-    assert seen[:5] == [600] * 5 and seen[5] == 60  # clamp(2 × p95, 60, 600)
+    for _ in range(9):
+        post(proxy)  # quick successes (well under a second each)
+    assert seen[:8] == [600] * 8 and seen[8] == 60  # clamp(max(2 × p95, 1.5 × slowest), 60, 600)
 
 
 def test_hung_provider_cooldown_is_per_provider_and_defaults_to_300():

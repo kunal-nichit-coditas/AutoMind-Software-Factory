@@ -405,3 +405,23 @@ def test_metrics_bar_shows_providers_and_switches():
     import config
     page = (config.ROOT / "ui/automind.html").read_text(encoding="utf-8")
     assert '"Providers", providerText(m.providers)' in page and "m.provider_switches.length} switches" in page
+
+
+def test_crash_inside_a_task_commits_the_record_on_the_run_branch(tmp_path):
+    llm, asks = fake()
+
+    class InterruptedEdit(FakeEngine):
+        def edit(self, run, task, instructions):
+            super().edit(run, task, instructions)  # half-done work on the task branch
+            raise KeyboardInterrupt
+
+    repo = make_python_repo(tmp_path)
+    with pytest.raises(KeyboardInterrupt):
+        go(tmp_path, asks, InterruptedEdit({"T01": [MUL_EDIT]}), repo=repo)
+    assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == "main" and porcelain(repo) == ""
+    assert "chore(factory): crashed run record" in git(["log", "--format=%s", "automind/run-T"], repo)
+    report = git(["show", "automind/run-T:.factory/REPORT.md"], repo)  # where print_outcome points
+    assert "CRASHED" in report
+    tasks = json.loads(git(["show", "automind/run-T:.factory/tasks.json"], repo))
+    assert tasks[0]["status"] == "running"  # the task branch's uncommitted notes were carried over
+    assert "def mul" not in git(["show", "automind/run-T:calc.py"], repo)  # the half-done code was not
