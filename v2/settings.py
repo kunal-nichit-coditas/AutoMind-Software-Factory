@@ -13,6 +13,8 @@ class ModelRole:
     edit_format: str = "diff"
     price_in_per_m: float = 0.0
     price_out_per_m: float = 0.0
+    reasoning_tag: str = ""  # tag models wrap inline reasoning in, e.g. "thought" (informational)
+    timeout_s: int = 600  # per-request timeout for slow open-weight models
 
 
 @dataclass

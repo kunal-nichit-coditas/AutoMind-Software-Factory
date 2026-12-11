@@ -93,7 +93,7 @@ class AiderEngine:
         """The full argv; starts with a bare `aider` that `edit` replaces by the resolved path."""
         coder = self.settings.role("coder")
         cmd = ["aider", *self._base_flags(Path(message_file).parent), "--edit-format", coder.edit_format,
-               "--no-stream", "--no-auto-commits", "--message-file", str(message_file)]
+               "--no-stream", "--timeout", str(coder.timeout_s), "--no-auto-commits", "--message-file", str(message_file)]
         for path in task.files_to_edit:
             cmd += ["--file", path]
         for path in task.files_to_read:

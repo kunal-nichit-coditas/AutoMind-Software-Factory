@@ -173,3 +173,43 @@ def test_url_for_before_start_raises():
     proxy = UsageProxy({}, EventLog(None, echo=False))
     with pytest.raises(RuntimeError, match="proxy not started"):
         proxy.url_for("coder")
+
+
+# -- open-weight hardening (Task 15) ------------------------------------------
+
+def test_ask_strips_inline_reasoning(setup):
+    upstream, log, proxy = setup
+    upstream.body = {"choices": [{"message": {"content": "<thought>x</thought>\nVERDICT: APPROVE"}}],
+                     "usage": {"prompt_tokens": 5, "completion_tokens": 9}}
+    assert make_role_ask(proxy, "coder", "m")("review", "s", "p") == "VERDICT: APPROVE"
+
+
+def test_ask_uses_role_timeout(setup):
+    _, _, proxy = setup
+    proxy.roles["coder"].timeout_s = 123
+    import v2.llm_roles as roles_module
+    seen = {}
+    real = roles_module.openai.OpenAI
+    roles_module.openai.OpenAI = lambda **kw: seen.update(kw) or real(**kw)
+    try:
+        make_role_ask(proxy, "coder", "m")
+    finally:
+        roles_module.openai.OpenAI = real
+    assert seen["timeout"] == 123
+
+
+def test_usage_estimated_when_completion_tokens_implausible(setup):
+    upstream, log, proxy = setup
+    upstream.body = {"choices": [{"message": {"content": "y" * 400}}],
+                     "usage": {"prompt_tokens": 5, "completion_tokens": 1}}
+    make_role_ask(proxy, "coder", "m")("s", "sys", "hi")
+    usage = [e for e in log.since(0) if e["type"] == "llm_usage"][0]
+    assert usage["completion_tokens"] == 1
+    assert usage["completion_tokens_est"] == 100 and usage["usage_estimated"] is True
+
+
+def test_usage_not_estimated_when_plausible(setup):
+    _, log, proxy = setup
+    make_role_ask(proxy, "coder", "m")("s", "sys", "hi")
+    usage = [e for e in log.since(0) if e["type"] == "llm_usage"][0]
+    assert "usage_estimated" not in usage

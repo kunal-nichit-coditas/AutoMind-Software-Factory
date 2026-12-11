@@ -127,10 +127,13 @@ base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
 model = "gemma-4-31b-it"
 key_env = "Gemini_API_Key"
 edit_format = "whole"
+reasoning_tag = "thought"
+timeout_s = 900
 ```
 
 Gemini models themselves are NOT allowed on Saturday; only open-weight ones. Gemma 4 is slow (about 30-100 s per
-reply) and emits inline `<thought>` text; Task 15 adds the `reasoning_tag` and `timeout_s` keys for that.
+reply) and emits inline `<thought>` text, which the factory strips from every role reply; `timeout_s` raises the request timeout
+(also passed to Aider as `--timeout`). Aider 0.86.2 has no `--reasoning-tag` CLI flag, so Aider's own replies are not stripped.
 
 ### Rehearsal results (fill in)
 

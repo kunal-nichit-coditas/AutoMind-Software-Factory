@@ -15,6 +15,15 @@ edit_format = "diff"        # Aider edit format: diff | whole | ...
 price_in_per_m = 0.0        # USD per million input tokens (for cost reporting)
 price_out_per_m = 0.0       # USD per million output tokens
 
+# Rehearsal with Gemma 4 via the Gemini API (free, open-weight). Replace [models.default] above with:
+# [models.default]
+# base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+# model = "gemma-4-31b-it"
+# key_env = "Gemini_API_Key"
+# reasoning_tag = "thought"   # Gemma writes its reasoning inline as <thought>...</thought>; we strip it
+# timeout_s = 900             # Gemma is slow (30-100 s per reply)
+# edit_format = "whole"       # safer for weaker models on small files
+
 # Per-role overrides (uncomment to use a different model for a role):
 # [models.scout]
 # base_url = "https://openrouter.ai/api/v1"

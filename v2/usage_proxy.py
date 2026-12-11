@@ -126,10 +126,17 @@ class UsageProxy:
         model = response_json.get("model") if isinstance(response_json, dict) else None
         if not model and isinstance(request_json, dict):
             model = request_json.get("model")
+        extra = {}
+        if counted:  # some open-weight endpoints report ~1 completion token for long replies: estimate instead
+            content = _reply_content(response_json)
+            completion = usage.get("completion_tokens")
+            if isinstance(completion, int) and completion < 5 and len(content) > 200:
+                extra = {"completion_tokens_est": len(content) // 4, "usage_estimated": True}
         self.log.emit(
             "llm_usage", role=role, model=model, status=status, seconds=seconds,
             prompt_tokens=usage.get("prompt_tokens") if counted else None,
             completion_tokens=usage.get("completion_tokens") if counted else None,
+            **extra,
         )
 
     @staticmethod
@@ -140,6 +147,14 @@ class UsageProxy:
         handler.send_header("Content-Length", str(len(data)))
         handler.end_headers()
         handler.wfile.write(data)
+
+
+def _reply_content(response_json) -> str:
+    """The first choice's text, or "" when the response has no such field."""
+    try:
+        return response_json["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError):
+        return ""
 
 
 def _parse_json(raw: bytes):
