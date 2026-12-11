@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Callable
 
 ROLES = ("scout", "planner", "coder", "reviewer")  # the model roles a run uses
+DEFAULT_TIMEOUT_S = 600  # per model request, unless a provider sets timeout_s
 
 
 @dataclass
@@ -17,7 +18,8 @@ class ModelRole:
     price_in_per_m: float = 0.0
     price_out_per_m: float = 0.0
     reasoning_tag: str = ""  # tag models wrap inline reasoning in, e.g. "thought" (Aider removes it)
-    timeout_s: int = 600  # per-request timeout for slow open-weight models
+    timeout_s: int = DEFAULT_TIMEOUT_S  # per-request timeout (raise it for slow open-weight models)
+    cooldown_s: int = 300  # after 5xx/timeouts persist, the provider is tried again after this (quota: own rules)
     name: str = ""  # provider name shown in events: the [providers.<name>] key, or the role for inline configs
 
 
@@ -59,7 +61,7 @@ class Timeouts:
     install_s: int = 600
     test_s: int = 300
     lint_s: int = 120
-    aider_s: int = 600
+    aider_s: int = 600  # one Aider run; raised to the coder's request timeout (whole failover chain) + 120 s
 
 
 @dataclass

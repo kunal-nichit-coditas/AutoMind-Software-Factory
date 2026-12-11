@@ -10,9 +10,14 @@ from v2.repo import git
 from v2.settings import Settings
 
 
+def _stamp() -> str:
+    """The current second as `<YYYYMMDD-HHMMSS>` (tests replace this)."""
+    return time.strftime("%Y%m%d-%H%M%S")
+
+
 def unique_run_id(repo: Path) -> str:
     """`<YYYYMMDD-HHMMSS>`, with `-2`, `-3`, ... added while its branch or `.factory/runs/` folder already exists."""
-    base = time.strftime("%Y%m%d-%H%M%S")
+    base = _stamp()
     run_id, n = base, 1
     while (git(["rev-parse", "--verify", "-q", f"refs/heads/automind/run-{run_id}"], repo, check=False)
            or (repo / ".factory" / "runs" / run_id).exists()):
@@ -84,11 +89,13 @@ class RunV2:
         return rel
 
     def ask_human(self, question: str) -> str | None:
-        """Ask the person; None (with a logged decision) when nobody is there."""
+        """Ask the person; None when nobody is there (logged) or nobody answered in time."""
         if self.human is None:
             self.log.emit("decision", text=f"no human available → assuming (question: {question})")
             return None
         answer = self.human(question)
+        if answer is None:  # asked, but nobody answered in time: the caller assumes
+            return None
         self.log.emit("human_input", question=question, answer=answer)
         return answer
 

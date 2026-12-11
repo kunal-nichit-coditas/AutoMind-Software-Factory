@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fnmatch import fnmatch, fnmatchcase
 from pathlib import Path, PurePosixPath
 
@@ -168,7 +168,42 @@ def guidance_section(standards: list[Standard]) -> str:
 
 
 def guidance_for(info, settings) -> str:
-    return guidance_section(applicable_standards(info, settings))
+    """The standards block for a prompt, plus a note on any term the problem itself asked for."""
+    text = guidance_section(applicable_standards(info, settings))
+    advisory = getattr(info, "advisory", None) or {}
+    if text and advisory:
+        terms = ", ".join(f"`{t}` ({sid})" for sid, found in advisory.items() for t in found)
+        text += ("\n\nRequested by the problem statement for this run, so advisory only (not a defect): " + terms)
+    return text
+
+
+def _term_text(term: str) -> str:
+    """The plain text of a violation term: `auth0*` -> `auth0`, `@clerk/` -> `@clerk/`."""
+    return term.replace("*", "").strip().lower()
+
+
+def requested_terms(standards: list[Standard], text: str) -> dict[str, list[str]]:
+    """standard id -> the violation terms (dependency names or texts) that `text` explicitly mentions."""
+    lowered = text.lower()
+    found = {}
+    for std in standards:
+        terms = [t for t in [*std.violation_deps, *std.violation_text]
+                 if len(_term_text(t)) >= 3 and _term_text(t) in lowered]
+        if terms:
+            found[std.id] = terms
+    return found
+
+
+def enforced(standards: list[Standard], advisory: dict[str, list[str]]) -> list[Standard]:
+    """The standards with this run's advisory terms removed (those are left to the review)."""
+    if not advisory:
+        return standards
+    kept = []
+    for std in standards:
+        skip = set(advisory.get(std.id, []))
+        kept.append(replace(std, violation_deps=[d for d in std.violation_deps if d not in skip],
+                            violation_text=[t for t in std.violation_text if t not in skip]))
+    return kept
 
 
 # ------------------------------------------------------------------ scanning the repo

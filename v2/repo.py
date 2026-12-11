@@ -151,6 +151,8 @@ def _pending_paths(repo: Path) -> list[str]:
         if len(entry) < 4:
             continue
         status, path = entry[:2], entry[3:]
+        if status == "D ":  # deletion already staged (e.g. `git rm --cached` of a now-ignored log): nothing to add
+            continue
         paths.append(path)
         if "R" in status or "C" in status:  # -z puts the original name in the next entry
             if i < len(entries) and entries[i]:

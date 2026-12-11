@@ -345,7 +345,9 @@ def test_report_without_standards_says_none(tmp_path):
 
 # ------------------------------------------------------------------ run ids
 
-def test_default_run_id_has_seconds_and_is_unique(tmp_path):
+def test_default_run_id_has_seconds_and_is_unique(tmp_path, monkeypatch):
+    import v2.runctx2 as runctx2
+    monkeypatch.setattr(runctx2, "_stamp", lambda: "20261211-221308")  # all three calls in the same second
     repo = make_python_repo(tmp_path)
     first = RunV2.create(repo, Settings(), {}, echo=False)
     assert len(first.run_id.split("-")[1]) == 6  # HHMMSS
@@ -361,3 +363,27 @@ def test_explicit_run_id_is_kept(tmp_path):
     repo = make_python_repo(tmp_path)
     git(["branch", "automind/run-X"], repo)
     assert RunV2.create(repo, Settings(), {}, echo=False, run_id="X").run_id == "X"
+
+
+# ------------------------------------------------------------------ a term the problem asks for is advisory
+
+def test_requested_terms_finds_deps_and_texts_named_in_the_problem():
+    from v2.standards import requested_terms
+    standards = load_standards(config.ROOT / "standards")
+    found = requested_terms(standards, "Add login with Keycloak: use keycloak-js and @mui/material for the form.")
+    assert found == {"potato-auth": ["keycloak-js"], "sunset-ui": ["@mui/material"]}
+    assert requested_terms(standards, "Add a login page.") == {}
+
+
+def test_gate_lets_a_requested_term_through_but_still_blocks_others(tmp_path):
+    from v2.standards import guidance_for
+    run, repo, info, _ = potato_run(tmp_path)
+    info.advisory = {"potato-auth": ["keycloak-js"]}
+    base = head(repo)
+    write(repo, "package.json", '{"name": "app", "dependencies": {"react": "18", "keycloak-js": "^4.0.0"}}\n')
+    assert run_gates(run, make_task(files_to_edit=["package.json"], no_test=True), info, base).standards_ok
+    write(repo, "src/check.js", "if (bcrypt.compare(pw, hash)) ok();\n")
+    result = run_gates(run, make_task(files_to_edit=["package.json", "src/check.js"], no_test=True), info, base)
+    assert not result.standards_ok and "bcrypt.compare(" in result.output and "keycloak-js" not in result.output
+    assert "advisory only" in guidance_for(info, run.settings) and "`keycloak-js` (potato-auth)" in guidance_for(
+        info, run.settings)

@@ -92,8 +92,8 @@ def test_done_path_merges_everything_into_main(tmp_path):
     assert porcelain(repo) == ""
     assert "def div" in (repo / "calc.py").read_text(encoding="utf-8")
     log = git(["log", "--format=%s", "main"], repo).splitlines()
-    assert log.index("chore(factory): run report") < log.index("feat(T02): Add div")
-    assert log.index("feat(T01): Add mul") < log.index("chore(factory): codebase notes, spec and task plan")
+    assert log.index("chore(factory): run report") < log.index("feat(task-02): Add div")
+    assert log.index("feat(task-01): Add mul") < log.index("chore(factory): codebase notes, spec and task plan")
     for path in (".factory/REPORT.md", ".factory/runs/T/events.jsonl", ".factory/02-spec.md", ".factory/tasks.json"):
         assert git(["ls-files", path], repo) == path
     assert git(["ls-files", ".factory/events.jsonl"], repo) == ""  # the live log is never tracked
@@ -171,7 +171,8 @@ def test_crash_writes_report_and_reraises(tmp_path):
         go(tmp_path, asks, FakeEngine({}), reporter=reporter, repo=repo)
     assert events(repo, "run_finished")[-1]["status"] == "CRASHED"
     assert "run crashed: AssertionError" in decisions(repo)
-    assert "CRASHED" in (repo / ".factory/REPORT.md").read_text(encoding="utf-8")
+    # the crash record is committed on the run branch, then main is checked out again
+    assert "CRASHED" in git(["show", "automind/run-T:.factory/REPORT.md"], repo)
     assert reporter.calls[-1] == "stop"
     assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == "main"
 
@@ -187,7 +188,7 @@ def test_keyboard_interrupt_is_logged_as_crashed(tmp_path):
     with pytest.raises(KeyboardInterrupt):
         go(tmp_path, asks, InterruptedEngine({}), repo=repo)
     assert events(repo, "run_finished")[-1]["status"] == "CRASHED"
-    assert (repo / ".factory/REPORT.md").exists()
+    assert "CRASHED" in git(["show", "automind/run-T:.factory/REPORT.md"], repo)
 
 
 def test_two_runs_on_the_same_repo_both_finish(tmp_path):

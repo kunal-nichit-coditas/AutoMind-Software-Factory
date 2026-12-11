@@ -1,6 +1,7 @@
 """The v2 orchestrator: one hands-off run, from an existing repo and a problem statement to a final PR.
 
-    scout → spec → plan → [ change requests? → task → task → ... ] → accept (→ one follow-up loop) → deliver
+    scout → spec → plan → [ change requests? → task → task → ... ] → accept (→ one follow-up loop)
+          (→ late change requests: one more round of tasks and accept) → deliver
 
 `run_v2` below reads top to bottom as that cycle. Every station lives in `v2/stations/`; the per-task
 loop (code → gates → review → merge) lives in `v2/taskloop.py`.
@@ -17,13 +18,13 @@ from llm import Ask
 from stations.s1_spec import blocker_question
 from v2.engine import CodeEngine
 from v2.inbox import ChangeInbox
-from v2.repo import GitHub, commit_paths, default_branch, exclude_locally, git, start_branch
+from v2.repo import GitError, GitHub, clean_worktree, commit_paths, current_branch, default_branch, exclude_locally, git, start_branch
 from v2.runctx2 import RunV2
 from v2.settings import Settings
-from v2.standards import load_standards, mentions_marker, standards_dir
+from v2.standards import load_standards, mentions_marker, requested_terms, standards_dir
 from v2.stations.accept import AcceptResult, ac_lines, accept
 from v2.stations.change import apply_change
-from v2.stations.deliver import EVENT_LOG, archive_live_log, build_report, deliver
+from v2.stations.deliver import LIVE_FILES, archive_live_log, build_report, deliver
 from v2.stations.gates import TOOL_CACHES
 from v2.stations.plan2 import make_tasks
 from v2.stations.scout import CodebaseInfo, scout
@@ -72,8 +73,9 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
         record.default = default_branch(run.repo)
         start_branch(run.repo, run.integration_branch, record.default)
         run.save("problem.md", problem)  # the run's input, next to its outputs (replay shows it too)
-        git(["rm", "--cached", "-q", "--ignore-unmatch", EVENT_LOG], run.repo)  # the live log is never tracked
-        exclude_locally(run.repo, [EVENT_LOG, *TOOL_CACHES])  # nor are the caches Scout's baseline leaves
+        # the live logs (events, reports) are never tracked: the reporter thread appends at any moment
+        git(["rm", "--cached", "-q", "--ignore-unmatch", *LIVE_FILES], run.repo)
+        exclude_locally(run.repo, [*LIVE_FILES, *TOOL_CACHES])  # nor are the caches Scout's baseline leaves
 
         # --- Phase 2: Scout reads the codebase and runs the baseline -----------------------------
         info = scout(run, engine, problem)
@@ -81,7 +83,7 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
 
         # --- Phase 3: Spec, asking the human only on a BLOCKER ------------------------------------
         record.spec = _spec_without_blockers(run, problem, info)
-        _standards_from_spec(run, info, record.spec)
+        _standards_from_spec(run, info, problem, record.spec)
         _notify(reporter)
         if blocker_question(record.spec) is not None:
             return deliver(run, "BLOCKED", problem, record.spec, [], None, record.default, github)
@@ -95,17 +97,14 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
         _work_through_tasks(run, record, engine, info, github, inbox, reporter)
 
         # --- Phase 6: Accept; failing criteria get one follow-up loop if time allows ---------------
-        if any(t.status == "done" for t in record.tasks):
-            record.acceptance = accept(run, record.spec, info, run.integration_branch, record.default)
-            _notify(reporter)
-            if record.acceptance.failed_acs() and not run.deadline_passed():
-                record.tasks += _follow_up_tasks(run, record)
-                save_tasks(run, record.tasks)
-                _work_through_tasks(run, record, engine, info, github, inbox, reporter)
-                record.acceptance = accept(run, record.spec, info, run.integration_branch, record.default)
-                _notify(reporter)
-        else:
-            run.log.emit("decision", text="no task finished → nothing to accept")
+        _accept_phase(run, record, engine, info, github, inbox, reporter, follow_ups=True)
+
+        # --- Phase 6b: change requests that arrived after the last task: one more round ------------
+        if inbox.poll() and not run.deadline_passed():
+            run.log.emit("decision", text="change request(s) arrived after the last task → applying them, "
+                                          "running the new tasks, then accepting once more")
+            _work_through_tasks(run, record, engine, info, github, inbox, reporter)
+            _accept_phase(run, record, engine, info, github, inbox, reporter, follow_ups=False)
 
         # --- Phase 7: Deliver: report, final commit, final PR ------------------------------------
         status = final_status(record.tasks, record.acceptance)
@@ -116,16 +115,44 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
 
 # ------------------------------------------------------------------ phases in detail
 
-def _standards_from_spec(run: RunV2, info: CodebaseInfo, spec: str) -> None:
-    """A spec that mentions a standard's markers makes that standard applicable too (plan, coder, review see it)."""
+def _accept_phase(run: RunV2, record: RunRecord, engine: CodeEngine, info: CodebaseInfo, github: GitHub | None,
+                  inbox: ChangeInbox, reporter, follow_ups: bool) -> None:
+    """Accept the finished work; with `follow_ups`, unmet criteria get one follow-up loop if time allows."""
+    if not any(t.status == "done" for t in record.tasks):
+        run.log.emit("decision", text="no task finished → nothing to accept")
+        return
+    record.acceptance = accept(run, record.spec, info, run.integration_branch, record.default)
+    _notify(reporter)
+    if (follow_ups and record.acceptance.failed_acs() and not record.acceptance.unavailable
+            and not run.deadline_passed()):
+        record.tasks += _follow_up_tasks(run, record)
+        save_tasks(run, record.tasks)
+        _work_through_tasks(run, record, engine, info, github, inbox, reporter)
+        record.acceptance = accept(run, record.spec, info, run.integration_branch, record.default)
+        _notify(reporter)
+
+
+def _standards_from_spec(run: RunV2, info: CodebaseInfo, problem: str, spec: str) -> None:
+    """A spec that mentions a standard's markers makes that standard applicable too (plan, coder, review see it).
+
+    A violation term the problem or spec explicitly asks for (e.g. "use Auth0") is demoted to review-only
+    for this run: the organisers' request wins over the house rule, and the decision is logged.
+    """
     if not run.settings.standards.enabled or blocker_question(spec) is not None:
         return
     loaded = load_standards(standards_dir(run.settings), run.log)
     added = [i for i in mentions_marker(loaded, spec) if i not in info.standards]
     if added:
         info.standards += added
-        run.save("codebase.json", info.to_json())
         run.log.emit("decision", text=f"the spec mentions project standards → also applying: {', '.join(added)}")
+    applicable = [s for s in loaded if s.id in info.standards]
+    advisory = requested_terms(applicable, f"{problem}\n{spec}")
+    for sid, terms in advisory.items():
+        for term in terms:
+            run.log.emit("decision", text=f"standard {sid}: '{term}' requested by the problem → advisory")
+    if added or advisory:
+        info.advisory = advisory
+        run.save("codebase.json", info.to_json())
 
 
 def _spec_without_blockers(run: RunV2, problem: str, info: CodebaseInfo) -> str:
@@ -209,14 +236,15 @@ def _follow_up_tasks(run: RunV2, record: RunRecord) -> list[Task]:
 
 
 def final_status(tasks: list[Task], acceptance: AcceptResult | None) -> str:
-    """DONE: every AC met and tests ok. PARTIAL: some task done. FAILED: nothing done."""
+    """DONE: at least one AC checked, every AC met and tests ok. PARTIAL: some task done. FAILED: nothing done.
+
+    Zero evaluated criteria is never DONE: then nobody verified the work (REPORT.md says so).
+    """
     done = [t for t in tasks if t.status == "done"]
     if not done:
         return "FAILED"
-    if acceptance is not None and acceptance.tests_ok:
-        acs_met = all(acceptance.acs.values()) if acceptance.acs else len(done) == len(tasks)
-        if acs_met:
-            return "DONE"
+    if acceptance is not None and acceptance.tests_ok and acceptance.acs and all(acceptance.acs.values()):
+        return "DONE"
     return "PARTIAL"
 
 
@@ -245,6 +273,41 @@ def _notify(reporter) -> None:
         reporter.notify()
 
 
+def _back_to_default(run: RunV2, record: RunRecord) -> None:
+    """After a crash: commit the run's record on its own branch, then check out the default branch.
+
+    Best effort, never raises. If git still refuses, the exact recovery command is logged instead.
+    """
+    try:
+        if not record.default or git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], run.repo, check=False):
+            return  # unknown default branch, or a merge in progress: leave the repo as it is
+        branch = current_branch(run.repo)
+        if branch.startswith("automind/task-"):  # the record belongs on the run branch, not the task's
+            _to_integration_keeping_factory(run)
+            branch = run.integration_branch
+        if branch.startswith("automind/"):  # never commit onto the default branch
+            commit_paths(run.repo, [".factory"], "chore(factory): crashed run record")
+        git(["checkout", record.default], run.repo)
+    except (GitError, OSError) as error:
+        run.log.emit("decision", text=f"could not go back to {record.default} after the crash ({str(error)[-200:]}) "
+                                      f"→ recover with: git stash -u && git checkout {record.default}")
+    except Exception:  # best effort: never hide the original crash
+        pass
+
+
+def _to_integration_keeping_factory(run: RunV2) -> None:
+    """Leave a crashed task branch for the integration branch: the task's code is dropped, the
+    factory's uncommitted notes (`.factory/`) are carried over."""
+    changed = [p for p in git(["-c", "core.quotepath=false", "diff", "--name-only", "HEAD", "--", ".factory"],
+                              run.repo, check=False).splitlines() if (run.repo / p).is_file()]
+    notes = {p: (run.repo / p).read_bytes() for p in changed}
+    git(["checkout", "-f", run.integration_branch], run.repo)
+    clean_worktree(run.repo)  # untracked task files go too; `.factory/` stays
+    for path, data in notes.items():
+        (run.repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (run.repo / path).write_bytes(data)
+
+
 @contextmanager
 def _crash_guard(run: RunV2, record: RunRecord, reporter):
     """Start/stop the reporter; on any exception (Ctrl+C too) log CRASHED, write REPORT.md, go back to
@@ -261,12 +324,7 @@ def _crash_guard(run: RunV2, record: RunRecord, reporter):
                                                record.acceptance, None))
         except Exception as report_error:  # best effort: never hide the original crash
             run.log.emit("decision", text=f"could not write REPORT.md: {report_error}")
-        try:
-            merging = git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], run.repo, check=False)
-            if record.default and not merging:
-                git(["checkout", record.default], run.repo, check=False)  # may refuse a dirty tree: fine
-        except Exception:  # best effort: never hide the original crash
-            pass
+        _back_to_default(run, record)
         raise
     finally:
         if reporter is not None:

@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from v2.commands import failing_test_ids, parse_test_counts, run_cmd
 from v2.engine import changed_files
 from v2.repo import exclude_locally, revert_paths, tracked_files, working_change
-from v2.standards import applicable_standards, find_violations
+from v2.standards import applicable_standards, enforced, find_violations
 from v2.runctx2 import RunV2
 from v2.stations.scout import CodebaseInfo
 from v2.tasks import Task
@@ -28,7 +28,7 @@ PROTECTED = (".factory/", ".github/", "package-lock.json", "yarn.lock", "pnpm-lo
              "Cargo.lock", "go.sum", *TEST_CONFIG)
 # Caches and reports that running tests or lint leaves behind; never part of a task's change.
 TOOL_CACHES = ["__pycache__/", "*.pyc", ".pytest_cache/", ".ruff_cache/", ".mypy_cache/", "node_modules/",
-               ".coverage", "coverage/", "htmlcov/", "junit*.xml", ".nyc_output/"]
+               ".coverage", "coverage/", "htmlcov/", "junit*.xml", ".nyc_output/", ".venv/"]
 TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs"}
 # test_x.py, tests.py, x_test.go, x.test.js, x.spec.ts, CalcTest.java (but not latest.py)
 TEST_NAME = re.compile(r"^(test_|tests?\.|spec_)|[._-](test|tests|spec)\.|[A-Za-z0-9](Test|Tests|Spec)\.")
@@ -140,7 +140,7 @@ def run_gates(run: RunV2, task: Task, info: CodebaseInfo, base: str) -> GateResu
     standards = applicable_standards(info, run.settings, run.log)
     if standards:
         _, diff = working_change(run.repo, base)
-        found = find_violations(standards, diff)
+        found = find_violations(enforced(standards, info.advisory), diff)  # requested terms: review only
         result.standards_violations = [v.message() for v in found]
         result.standards_ok = not found
         problems += result.standards_violations

@@ -231,7 +231,7 @@ Failover lives in the usage proxy, so every client (role asks and any coding eng
 
 ### 5.8 Multiple coding engines
 
-Placeholder: Aider, OpenCode and Goose behind `CodeEngine` with fallback (Task 17).
+Skipped by user: Aider only. (`CodeEngine` stays a small interface, so another engine could be added later.)
 
 ## 6. Decided by the user
 - Approach B (our orchestrator + Aider as coding node).

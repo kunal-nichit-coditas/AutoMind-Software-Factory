@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -16,6 +17,7 @@ from pathlib import Path
 
 OUTPUT_LIMIT = 20_000
 NPM_STUB = "no test specified"  # the default `npm init` test script
+SECRET_WORDS = ("KEY", "TOKEN", "SECRET")  # environment variables named like this never reach target commands
 
 
 @dataclass
@@ -68,12 +70,17 @@ def _execute(popen_args, shell: bool, cwd: Path, timeout: int, env: dict | None)
                      seconds=round(time.time() - start, 2), timed_out=timed_out)
 
 
+def safe_environ() -> dict[str, str]:
+    """Our environment without anything secret-looking (API keys, tokens): the target's code is not ours."""
+    return {k: v for k, v in os.environ.items() if not any(w in k.upper() for w in SECRET_WORDS)}
+
+
 def run_cmd(cmd: str, cwd: Path, timeout: int, env: dict | None = None) -> CmdResult:
-    """Run a shell command; combined output (last 20 000 chars); kill the tree on timeout."""
+    """Run a target-repo shell command (install/test/lint) without our secrets in its environment;
+    combined output (last 20 000 chars); kill the tree on timeout."""
     if not cmd.strip():
         return CmdResult(True, None, "(no command)", 0.0, False)
-    full_env = {**os.environ, **env} if env else None
-    return _execute(cmd, True, cwd, timeout, full_env)
+    return _execute(cmd, True, cwd, timeout, {**safe_environ(), **(env or {})})
 
 
 def run_args(args: list[str], cwd: Path, timeout: int, env: dict) -> CmdResult:
@@ -82,6 +89,11 @@ def run_args(args: list[str], cwd: Path, timeout: int, env: dict) -> CmdResult:
 
 
 # -------------------------------------------------------------- detection
+
+def find_uv() -> str | None:
+    """Path of the `uv` tool, or None (tests replace this)."""
+    return shutil.which("uv")
+
 
 def _read(path: Path) -> str:
     try:
@@ -108,25 +120,38 @@ def _detect_node(repo: Path) -> dict:
     }
 
 
+VENV_PYTHON = r".venv\Scripts\python.exe" if sys.platform == "win32" else ".venv/bin/python"
+
+
 def _detect_python(repo: Path) -> dict:
+    """pytest/ruff/flake8 commands. With `uv` on PATH everything runs in the repo's own `.venv` (Python 3.12),
+    so the target's dependencies never mix with the factory's; otherwise the `python` on PATH is used."""
     requirements = sorted(repo.glob("requirements*.txt"))
     if (repo / "requirements.txt").exists():
-        install = "python -m pip install -r requirements.txt"
+        packages = "-r requirements.txt"
     elif (repo / "pyproject.toml").exists() or (repo / "setup.py").exists():
-        install = "python -m pip install -e ."
+        packages = "-e ."
     else:
-        install = f"python -m pip install -r {requirements[0].name}"
+        packages = f"-r {requirements[0].name}"
     has_tests = ((repo / "tests").is_dir() or (repo / "test").is_dir()
                  or any(repo.glob("test_*.py")))
     pyproject = _read(repo / "pyproject.toml")
     if "[tool.ruff" in pyproject or (repo / "ruff.toml").exists() or (repo / ".ruff.toml").exists():
-        lint = "python -m ruff check ."
+        linter = "ruff"
     elif (repo / ".flake8").exists() or any(
             "[flake8]" in _read(repo / name) for name in ("setup.cfg", "tox.ini")):
-        lint = "python -m flake8"
+        linter = "flake8"
     else:
-        lint = ""
-    return {"install": install, "test": "python -m pytest -q" if has_tests else "", "lint": lint}
+        linter = ""
+    tools = " ".join(t for t in ("pytest" if has_tests else "", linter) if t)
+    if find_uv():
+        python = VENV_PYTHON
+        install = f"uv venv .venv --python 3.12 --allow-existing && uv pip install -p .venv {packages} {tools}".strip()
+    else:
+        python = "python"
+        install = f"python -m pip install {packages} {'pytest' if has_tests else ''}".strip()
+    lint = {"ruff": f"{python} -m ruff check .", "flake8": f"{python} -m flake8", "": ""}[linter]
+    return {"install": install, "test": f"{python} -m pytest -q" if has_tests else "", "lint": lint}
 
 
 def _detect_gradle(repo: Path) -> dict:

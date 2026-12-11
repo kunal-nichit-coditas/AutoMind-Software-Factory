@@ -58,12 +58,12 @@ def test_happy_path_merges_and_marks_done(tmp_path):
     assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == run.integration_branch
     assert "def mul" in (repo / "calc.py").read_text(encoding="utf-8")
     log = git(["log", "--format=%s", run.integration_branch], repo)
-    assert "feat(T01): Add mul" in log
+    assert "feat(task-01): Add mul" in log
     assert "automind/task-01-add-mul" not in branches(repo)
     assert (repo / ".factory/reviews/T01-1.md").exists()
     assert git(["ls-files", ".factory/reviews/T01-1.md"], repo)  # the factory's notes ship with the task
     title, body = next((c[3], c[4]) for c in github.calls if c[0] == "open_pr")
-    assert title == "feat(T01): Add mul"
+    assert title == "feat(task-01): Add mul"
     for part in ("Add a mul(a, b) function.", "AC1", "calc.py", "test_mul.py", "Gates", "APPROVE", "Meets AC1."):
         assert part in body, part
     pr = events(repo, "pr")[-1]
@@ -168,7 +168,7 @@ def test_two_tasks_in_a_row_build_on_each_other(tmp_path):
     for task in tasks:
         assert run_task(run, task, engine, make_info(), run.integration_branch, None, tasks=tasks) == "done"
     log = git(["log", "--format=%s", run.integration_branch], repo)
-    assert "feat(T01): Add mul" in log and "feat(T02): Add div" in log
+    assert "feat(task-01): Add mul" in log and "feat(task-02): Add div" in log
     assert (saved_status(repo, "T01"), saved_status(repo, "T02")) == ("done", "done")
     assert tree_is_clean(repo)
 
@@ -180,10 +180,15 @@ def test_event_log_is_never_committed_with_a_task(tmp_path):
     assert git(["ls-files", ".factory/tasks.md", ".factory/reviews"], repo)  # other notes are committed
 
 
-def test_crash_during_review_fails_the_task_cleanly(tmp_path):
-    run, repo, _ = make_run(tmp_path, {})  # the reviewer has no reply → FakeLLM raises
+def test_crash_during_commit_fails_the_task_cleanly(tmp_path, monkeypatch):
+    run, repo, _ = make_run(tmp_path, {"review": [APPROVE]})
     before = head(repo, run.integration_branch)
     task = make_task()
+
+    def crash(*args, **kwargs):
+        raise AssertionError("a bug while committing")
+
+    monkeypatch.setattr(taskloop, "commit_all", crash)  # (a reviewer outage no longer fails the task)
     status = run_task(run, task, FakeEngine({"T01": [GOOD_EDIT]}), make_info(), run.integration_branch, None,
                       tasks=[task])
     assert status == "failed" and saved_status(repo) == "failed"

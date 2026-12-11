@@ -31,6 +31,7 @@ DEFAULT_REQUEST = "an expense splitter: enter who paid what, it prints who owes 
 UI_DIR = Path(__file__).resolve().parent / "ui"
 MAX_CHANGE_REQUEST_CHARS = 8000
 MAX_BODY_BYTES = 64_000  # a POST body; change requests are the largest
+ANSWER_TIMEOUT_S = 600  # a blocker question nobody answers within 10 min: the run assumes and goes on
 ANSWERS = {"approve_spec": ("approve", "edit", "stop"), "question": ("answered",)}
 
 
@@ -85,15 +86,23 @@ class Dashboard:
         """Spec approval: wait for the page to answer approve / edit / stop."""
         return self._wait_for_answer("approve_spec")
 
-    def ask_human(self, question: str) -> str:
-        """Blocker question: wait for the page to send an answer."""
-        decision, feedback = self._wait_for_answer("question")
-        return feedback
+    def ask_human(self, question: str) -> str | None:
+        """Blocker question: wait for the page to send an answer; None when nobody answers in ANSWER_TIMEOUT_S."""
+        answer = self._wait_for_answer("question", ANSWER_TIMEOUT_S)
+        return None if answer is None else answer[1]
 
-    def _wait_for_answer(self, kind: str) -> tuple[str, str]:
+    def _wait_for_answer(self, kind: str, timeout: float | None = None) -> tuple[str, str] | None:
+        """The page's (decision, feedback); None after `timeout` seconds without one (None: wait forever)."""
         with self._lock:
             self._waiting_for = kind
-        return self._answers.get()  # answer() clears _waiting_for when it accepts
+        try:
+            return self._answers.get(timeout=timeout)  # answer() clears _waiting_for when it accepts
+        except queue.Empty:
+            with self._lock:
+                if self._waiting_for == kind:
+                    self._waiting_for = None  # a late answer gets 409 instead of being queued for nobody
+                    return None
+            return self._answers.get()  # answer() accepted it in the same instant
 
     # ------------------------------------------------------------ called by the web server
 

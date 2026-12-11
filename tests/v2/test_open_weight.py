@@ -47,7 +47,7 @@ def test_settings_parse_new_keys_and_defaults(tmp_path):
 
 def test_aider_command_passes_timeout():
     settings = Settings(models={"coder": ModelRole("http://x", "m", "K", timeout_s=900, reasoning_tag="thought")})
-    cmd = AiderEngine(settings, StubProxy()).aider_command(make_task(), "msg.md")
+    cmd = AiderEngine(settings, StubProxy(900.0)).aider_command(make_task(), "msg.md")
     assert cmd[cmd.index("--timeout") + 1] == "900"
     assert cmd[cmd.index("--model-settings-file") + 1].replace("\\", "/").endswith("model-settings.yml")
 
@@ -73,3 +73,29 @@ def test_metrics_use_estimate_when_flagged():
              "completion_tokens_est": 100, "usage_estimated": True}
     _add_usage(tokens, event, Settings())
     assert tokens["completion"] == 100 and tokens["total"] == 105
+
+
+def test_aider_waits_for_the_whole_failover_chain():
+    """Aider's request timeout is the proxy's client timeout (every provider may be tried), and the
+    subprocess gets that plus two minutes, never less than aider_s."""
+    settings = Settings(models={"coder": ModelRole("http://x", "m", "K", timeout_s=180)})
+    engine = AiderEngine(settings, StubProxy(2190.5))
+    cmd = engine.aider_command(make_task(), "msg.md")
+    assert cmd[cmd.index("--timeout") + 1] == "2190"
+    assert engine.run_timeout_s() == 2190 + 120
+    assert AiderEngine(settings, StubProxy(180.0)).run_timeout_s() == settings.timeouts.aider_s == 600
+
+
+def test_aider_subprocess_gets_the_run_timeout(tmp_path, monkeypatch):
+    from tests.v2.test_engine import make_python_repo, make_run
+    from v2 import engine as engine_mod
+    from v2.commands import CmdResult
+    seen = {}
+    monkeypatch.setattr(engine_mod.shutil, "which", lambda name: "aider")
+    monkeypatch.setattr(engine_mod, "run_args",
+                        lambda cmd, cwd, timeout, env: seen.setdefault("timeout", timeout) and CmdResult(
+                            True, 0, "ok", 0.1, False))
+    settings = Settings(models={"coder": ModelRole("http://x", "m", "K")})
+    run = make_run(make_python_repo(tmp_path), settings)
+    AiderEngine(settings, StubProxy(1000.0)).edit(run, make_task(files_to_edit=["calc.py"]), "do it")
+    assert seen["timeout"] == 1120
