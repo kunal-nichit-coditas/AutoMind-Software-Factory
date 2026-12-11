@@ -22,15 +22,18 @@ from typing import Callable
 
 import config
 from events import EventLog
+from v2.reasoning import has_reasoning, strip_reasoning
+from v2.reporter import redact
 from v2.settings import ModelRole
 
 USER_AGENT = "AutoMind-Factory/2"  # urllib's default is rejected by some providers
 RETRY_STATUSES = (408, 500, 502, 503, 504)
-QUOTA_WORDS = ("per day", "per-day", "perday", "quota", "credits", "insufficient")
+HARD_WORDS = ("per day", "per-day", "perday", "credits", "insufficient")  # will not clear soon
 LONG_RESET_S = 300  # a rate limit that resets later than this counts as exhausted
 MAX_RETRY_AFTER_S = 30  # longer waits are not worth it: switch instead
-RETRY_BUDGET_S = 45  # most time one provider may spend on one request before we switch
+RETRY_BUDGET_S = 45  # most time one provider may spend on one request (calls + waits) before we switch
 COOLDOWN_S = 600  # a provider that kept failing (5xx, timeouts) is tried again after this
+MIN_DOWN_S = 60  # a switched-away provider stays out at least this long, even with a shorter reset
 
 
 def classify(status: int, headers, body_text: str) -> str:
@@ -47,40 +50,69 @@ def classify(status: int, headers, body_text: str) -> str:
     if status == 402:
         return "switch"
     if status == 429:
-        return "switch" if _looks_exhausted(headers, body_text) else "retry"
+        return _classify_429(headers, body_text)
     if status in RETRY_STATUSES:
         return "retry"
     return "fail"
 
 
-def _looks_exhausted(headers, body_text: str) -> bool:
-    """A 429 that will not clear soon: a daily limit, a quota or credits, or a far-away reset time."""
+def _classify_429(headers, body_text: str) -> str:
+    """A rate limit: "switch" when it will not clear soon, else "retry".
+
+    Hard words (a daily limit, credits) always switch. Soft signals (any "quota", Gemini's
+    RESOURCE_EXHAUSTED + QuotaFailure) also cover per-minute limits, so they retry when the reset is
+    known and short. Otherwise only a far-away reset switches.
+    """
     text = body_text.lower()
-    if any(word in text for word in QUOTA_WORDS):
-        return True
-    if "resource_exhausted" in text and "quotafailure" in text:
-        return True
+    if any(word in text for word in HARD_WORDS):
+        return "switch"
     reset = reset_seconds(headers, body_text)
-    return reset is not None and reset > LONG_RESET_S
+    if "quota" in text or ("resource_exhausted" in text and "quotafailure" in text):
+        return "retry" if reset is not None and reset <= MAX_RETRY_AFTER_S else "switch"
+    return "switch" if reset is not None and reset > LONG_RESET_S else "retry"
 
 
 def reset_seconds(headers, body_text: str = "") -> float | None:
-    """Seconds until the provider's limit resets, from retry-after / x-ratelimit-reset* / Gemini retryDelay."""
-    found = []
-    for name, value in _lower(headers).items():
-        if name == "retry-after" or name.startswith("x-ratelimit-reset"):
-            seconds = _duration(value)
-            if seconds is not None:
-                found.append(seconds)
+    """Seconds until the limit that was hit resets.
+
+    In order: retry-after, Gemini's retryDelay, then x-ratelimit-reset* (the one matching the limit
+    named in the body, e.g. tokens, else the soonest). Unrelated limits are never combined: Groq
+    always sends a minutes-long reset-requests even when only the tokens-per-minute limit was hit.
+    """
+    lowered = _lower(headers)
+    retry_after = _duration(lowered.get("retry-after", ""))
+    if retry_after is not None:
+        return retry_after
     delay = re.search(r'"retryDelay"\s*:\s*"([\d.]+)s"', body_text or "")
     if delay:
-        found.append(float(delay.group(1)))
-    return max(found) if found else None
+        return float(delay.group(1))
+    resets = {name: _duration(value) for name, value in lowered.items() if name.startswith("x-ratelimit-reset")}
+    resets = {name: seconds for name, seconds in resets.items() if seconds is not None}
+    if not resets:
+        return None
+    text = (body_text or "").lower()
+    for kind in ("tokens", "requests"):
+        if f"x-ratelimit-reset-{kind}" in resets and kind in text:
+            return resets[f"x-ratelimit-reset-{kind}"]
+    return min(resets.values())
+
+
+def _down_seconds(text: str, reset: float | None) -> float:
+    """How long a provider we switched away from (quota/credits) stays out of rotation."""
+    lower = text.lower()
+    if "afford" in lower:  # OpenRouter: this request's max_tokens is too big for the balance; others may fit
+        return COOLDOWN_S
+    if reset is None:
+        return math.inf  # unknown: for the rest of the run
+    floor = COOLDOWN_S if any(word in lower for word in HARD_WORDS) else MIN_DOWN_S
+    return max(reset, floor)
 
 
 def _duration(value: str) -> float | None:
-    """'12', '7.66s', '2m59.5s', '1h2m' or an epoch time (s or ms) -> seconds from now."""
+    """'12', '7.66s', '2m59.5s', '1h2m' or an epoch time (s or ms) -> seconds from now; None if unreadable."""
     value = str(value).strip()
+    if not value:
+        return None
     try:
         number = float(value)
     except ValueError:
@@ -261,7 +293,8 @@ class UsageProxy:
                 timed_out = isinstance(error, TimeoutError) or "timed out" in str(error)
             else:
                 if request["counts_usage"]:
-                    self._record(role, provider, request["json"], data, status, seconds)
+                    self._record(role, provider, request["json"], data, status, seconds)  # the original reply
+                    data = _strip_reply(request["json"], status, data)
                 text = data.decode("utf-8", errors="replace")
                 verdict, timed_out = classify(status, headers, text), False
             if not retries:
@@ -273,7 +306,7 @@ class UsageProxy:
                 return status, data, content_type, verdict
             reset = reset_seconds(headers, text)
             if verdict == "switch":  # out of quota or credits: back only after the reset, if we know it
-                self._mark_down(provider, reset if reset is not None else math.inf, f"HTTP {status}: {_short(data)}")
+                self._mark_down(provider, _down_seconds(text, reset), f"HTTP {status}: {_short(data)}")
                 return status, data, content_type, "switch"
             # retry-class: wait and try the same provider again while the time budget allows
             delay = self.retry_delays[attempt] if attempt < len(self.retry_delays) else None
@@ -282,7 +315,7 @@ class UsageProxy:
             too_long = reset is not None and reset > MAX_RETRY_AFTER_S
             if delay is None or too_long or timed_out or time.monotonic() - started + delay > RETRY_BUDGET_S:
                 why = "timed out" if timed_out else f"HTTP {status}"
-                self._mark_down(provider, reset if too_long else COOLDOWN_S,
+                self._mark_down(provider, max(reset, MIN_DOWN_S) if too_long else COOLDOWN_S,
                                 f"{why} after {attempt + 1} tries: {_short(data)}")
                 return status, data, content_type, "switch"
             time.sleep(delay)
@@ -341,11 +374,14 @@ class UsageProxy:
 
     @staticmethod
     def _send(handler: BaseHTTPRequestHandler, status: int, data: bytes, content_type: str | None) -> None:
-        handler.send_response(status)
-        handler.send_header("Content-Type", content_type or "application/json")
-        handler.send_header("Content-Length", str(len(data)))
-        handler.end_headers()
-        handler.wfile.write(data)
+        try:
+            handler.send_response(status)
+            handler.send_header("Content-Type", content_type or "application/json")
+            handler.send_header("Content-Length", str(len(data)))
+            handler.end_headers()
+            handler.wfile.write(data)
+        except OSError:  # the client hung up (e.g. its own timeout); nothing left to do
+            pass
 
     @classmethod
     def _reply(cls, handler: BaseHTTPRequestHandler, status: int, payload: dict) -> None:
@@ -360,11 +396,28 @@ def _as_chain(role: str, value) -> list[ModelRole]:
     return [p if p.name else dataclasses.replace(p, name=role) for p in chain]
 
 
+def _strip_reply(request_json, status: int, data: bytes) -> bytes:
+    """A 200 non-streaming reply with inline reasoning removed from each choice; untouched bytes otherwise."""
+    if status != 200 or (isinstance(request_json, dict) and request_json.get("stream") is True):
+        return data
+    reply = _parse_json(data)
+    if not isinstance(reply, dict) or not isinstance(reply.get("choices"), list):
+        return data
+    changed = False
+    for choice in reply["choices"]:
+        message = choice.get("message") if isinstance(choice, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str) and has_reasoning(content):
+            message["content"] = strip_reasoning(content)
+            changed = True
+    return json.dumps(reply).encode() if changed else data
+
+
 def _short(data: bytes) -> str:
-    """The provider's error message, cut short for an event line."""
+    """The provider's error message, cut short and with URLs redacted, for an event line."""
     error = _body_error(data.decode("utf-8", errors="replace"))
     text = str(error.get("message", "")) if error else data.decode("utf-8", errors="replace")
-    return " ".join(text.split())[:160] or "no details"
+    return redact(" ".join(text.split()))[:160] or "no details"
 
 
 def _reply_content(response_json) -> str:

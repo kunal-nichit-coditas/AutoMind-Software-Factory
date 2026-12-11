@@ -27,14 +27,16 @@ def _cell(text) -> str:
 
 
 def _tokens_by_role(run: RunV2) -> dict[str, list]:
-    """role -> [calls, prompt tokens, completion tokens, cost], from the llm_usage events."""
+    """role -> [answered calls, prompt tokens, completion tokens, cost], from the llm_usage events.
+
+    Only status-200 events count as calls; retries and failovers are upstream attempts, not calls."""
     totals: dict[str, list] = {}
     for event in run.log.since(0):
         if event["type"] == "llm_usage":
             role = str(event.get("role") or "?")
             row = totals.setdefault(role, [0, 0, 0, 0.0])
             tokens_in, tokens_out = event.get("prompt_tokens") or 0, event.get("completion_tokens") or 0
-            row[0] += 1
+            row[0] += 1 if event.get("status") == 200 else 0
             row[1] += tokens_in
             row[2] += tokens_out
             row[3] += _cost(run, role, event.get("provider"), tokens_in, tokens_out)
@@ -43,12 +45,9 @@ def _tokens_by_role(run: RunV2) -> dict[str, list]:
 
 def _cost(run: RunV2, role: str, provider: str | None, tokens_in: int, tokens_out: int) -> float:
     """Estimated cost from the price table in factory.toml: the answering provider's prices, else the role's."""
-    model = run.settings.providers.get(provider or "")
+    model = run.settings.prices_for(role, provider)
     if model is None:
-        try:
-            model = run.settings.role(role)
-        except KeyError:
-            return 0.0
+        return 0.0
     return (tokens_in * model.price_in_per_m + tokens_out * model.price_out_per_m) / 1_000_000
 
 

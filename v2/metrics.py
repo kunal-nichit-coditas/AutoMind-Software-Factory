@@ -8,7 +8,7 @@ Notes on what the events can tell us:
 - `total` tasks comes from the optional `tasks` list (tasks.json, which includes pending ones);
   without it, only tasks seen in events are counted.
 """
-from v2.settings import Settings
+from v2.settings import ROLES, Settings
 from v2.tasks import Task
 
 STATUSES = ("done", "failed", "skipped", "cancelled")
@@ -25,7 +25,7 @@ def metrics(events: list[dict], settings: Settings, now: float, tasks: list[Task
     cost = 0.0
     human_inputs: list[dict] = []
     change_requests: dict[str, dict] = {}
-    providers = {role: model.name or role for role, model in settings.models.items()}  # role -> active provider
+    providers = _primaries(settings)  # role -> the provider currently answering it
     provider_switches: list[dict] = []
 
     for event in events:
@@ -103,10 +103,18 @@ def _add_usage(tokens: dict, event: dict, settings: Settings) -> float:
     tokens["prompt"] += prompt
     tokens["completion"] += completion
     tokens["total"] += prompt + completion
-    model = settings.providers.get(event.get("provider") or "")  # prices follow the provider that answered
+    model = settings.prices_for(role, event.get("provider"))  # prices follow the provider that answered
     if model is None:
-        try:
-            model = settings.role(role)
-        except KeyError:
-            return 0.0
+        return 0.0
     return (prompt * model.price_in_per_m + completion * model.price_out_per_m) / 1_000_000
+
+
+def _primaries(settings: Settings) -> dict[str, str]:
+    """Each run role's primary provider name (roles without a model are left out)."""
+    names = {}
+    for role in ROLES:
+        try:
+            names[role] = settings.role(role).name or role
+        except KeyError:
+            pass
+    return names

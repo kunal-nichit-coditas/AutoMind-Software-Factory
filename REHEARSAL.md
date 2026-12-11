@@ -143,6 +143,9 @@ examples in `factory.example.toml`; keys go in `.env`, e.g. `GROQ_API_KEY=...`).
 own: 402, a 429 that mentions a daily limit/quota/credits, or 5xx/timeouts that persist after two retries move the role to
 the next provider and replay the same request; Aider and the role prompts just see a slower answer. A fallback with no
 key set, or one that answers 401/403, is skipped for the rest of the run.
+A role with its own `[models.<role>]` table must list its own `fallbacks` (only roles without a table use
+default's). The proxy also strips inline reasoning tags from replies, so a backup that writes `<think>` while the
+primary writes `<thought>` does not confuse Aider.
 
 How a switch shows up:
 - Terminal and dashboard decision feed: `provider switch (coder): gemma → groq — HTTP 402: ...` (and

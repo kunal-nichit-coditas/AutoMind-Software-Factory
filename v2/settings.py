@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Callable
 
+ROLES = ("scout", "planner", "coder", "reviewer")  # the model roles a run uses
+
 
 @dataclass
 class ModelRole:
@@ -80,6 +82,17 @@ class Settings:
         if "default" in self.models:
             return self.models["default"]
         raise KeyError(f"no model configured for role '{name}' (and no [models.default])")
+
+    def prices_for(self, role: str, provider: str | None = None) -> ModelRole | None:
+        """Where a call's prices come from: the role's own settings when its primary answered (so role
+        overrides win), else the named provider; None when neither is configured."""
+        try:
+            primary = self.role(role)
+        except KeyError:
+            primary = None
+        if provider and (primary is None or primary.name != provider):
+            return self.providers.get(provider, primary)
+        return primary
 
     def chain(self, name: str, key_lookup: Callable[[str], str | None] | None = None) -> list[ModelRole]:
         """The role's primary provider followed by its fallbacks, in order.

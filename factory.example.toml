@@ -58,6 +58,8 @@ price_out_per_m = 0.0       # USD per million output tokens
 # provider = "gemma"
 # fallbacks = ["groq", "openrouter", "ollama"]
 # edit_format = "whole"        # role fields may still override the provider's
+#
+# A role with its own [models.<role>] table does NOT inherit default's fallbacks: list them there too.
 
 # Per-role overrides (uncomment to use a different model for a role):
 # [models.scout]

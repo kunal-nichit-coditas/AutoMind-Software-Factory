@@ -115,6 +115,33 @@ def test_classify_openrouter_402_and_200_with_error():
     assert classify(200, {}, '{"error":{"code":400,"message":"bad"}}') == "fail"
 
 
+def test_classify_groq_tpm_ignores_the_unrelated_requests_reset():
+    body = '{"error":{"message":"Rate limit reached on tokens per minute (TPM). Please try again in 8s."}}'
+    headers = {"retry-after": "8", "x-ratelimit-reset-requests": "6m40s", "x-ratelimit-reset-tokens": "8s"}
+    assert classify(429, headers, body) == "retry"
+    del headers["retry-after"]
+    assert classify(429, headers, body) == "retry"  # the tokens reset matches the body
+
+
+def test_classify_gemini_per_minute_retries_and_per_day_switches():
+    def gemini(quota_id, delay):
+        return json.dumps({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                                     "message": "You exceeded your current quota.",
+                                     "details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                                                  "violations": [{"quotaId": quota_id}]},
+                                                 {"@type": "type.googleapis.com/google.rpc.RetryInfo",
+                                                  "retryDelay": delay}]}})
+    assert classify(429, {}, gemini("GenerateRequestsPerMinutePerProjectPerModel-FreeTier", "21s")) == "retry"
+    assert classify(429, {}, gemini("GenerateRequestsPerDayPerProjectPerModel-FreeTier", "21s")) == "switch"
+    assert classify(429, {}, gemini("GenerateRequestsPerMinutePerProjectPerModel-FreeTier", "90s")) == "switch"
+
+
+def test_classify_openrouter_free_per_minute_retries():
+    body = '{"error":{"message":"Rate limit exceeded: free-models-per-min. ","code":429}}'
+    assert classify(429, {"X-RateLimit-Reset": "20"}, body) == "retry"
+    assert classify(429, {}, body.replace("per-min", "per-day")) == "switch"
+
+
 def test_classify_gemini_resource_exhausted_quota_failure():
     body = json.dumps([{"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Too many",
                                   "details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure"}]}}])
@@ -376,7 +403,8 @@ def test_metrics_track_active_provider_switches_and_prices():
               {"i": 2, "t": 3.0, "type": "llm_usage", "role": "coder", "provider": "groq", "status": 200,
                "prompt_tokens": 2, "completion_tokens": 0}]
     m = metrics(events, s, 5.0)
-    assert m["providers"]["coder"] == "groq" and m["providers"]["default"] == "gemma"
+    assert m["providers"]["coder"] == "groq" and m["providers"]["planner"] == "gemma"
+    assert set(m["providers"]) == {"scout", "planner", "coder", "reviewer"}
     assert m["provider_switches"] == [{"role": "coder", "from": "gemma", "to": "groq", "reason": "HTTP 402", "t": 2.0}]
     assert m["cost_usd"] == pytest.approx(2.0)
     assert report_payload(m)["providers"]["coder"] == "groq"
@@ -402,3 +430,48 @@ def test_report_lists_switches_and_prices_by_provider(tmp_path):
     assert "Total estimated cost: 3.0000 USD" in report
     empty = RunV2.create(make_python_repo(tmp_path / "b"), s, {}, echo=False, run_id="G")
     assert "no provider switches" in build_report(empty, "DONE", "p", "", [], None, 1)
+
+
+def test_backup_reasoning_is_stripped_by_the_proxy(pair):
+    primary, backup, log, proxy = pair
+    primary.script = [(402, {"error": "no credits"}, {})]
+    long_reply = "<think>" + "x" * 400 + "</think>\nfinal answer"
+    backup.script = [(200, {"choices": [{"message": {"content": long_reply}}],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1}}, {})]
+    _, body = post(proxy)
+    assert body["choices"][0]["message"]["content"] == "final answer"
+    usage = of(log, "llm_usage")[-1]
+    assert usage["usage_estimated"] is True and usage["completion_tokens_est"] > 100  # recorded on the original
+
+
+def test_reply_without_tags_is_byte_identical():
+    raw = b'{"choices": [{"message": {"content": "  plain  "}}],   "usage": {}}'
+    from v2.usage_proxy import _strip_reply
+    assert _strip_reply({"model": "m"}, 200, raw) is raw
+    assert _strip_reply({"stream": True}, 200, b'{"choices":[{"message":{"content":"<think>a</think>b"}}]}').startswith(b'{"choices":[{')
+
+
+def test_switch_mark_down_durations():
+    import math
+    from v2.usage_proxy import COOLDOWN_S, MIN_DOWN_S, _down_seconds
+    assert _down_seconds("You requested up to 4000 tokens, but can only afford 1200", None) == COOLDOWN_S
+    assert _down_seconds("quota", 5) == MIN_DOWN_S
+    assert _down_seconds("tokens per day", 20) == COOLDOWN_S
+    assert _down_seconds("no credits", None) == math.inf
+    assert _down_seconds("quota", 900) == 900
+
+
+def test_role_price_override_wins_for_its_own_provider(tmp_path):
+    path = tmp_path / "factory.toml"
+    path.write_text('[providers.groq]\nbase_url = "u"\nmodel = "q"\nkey_env = "K"\nprice_in_per_m = 1.0\n'
+                    '[models.coder]\nprovider = "groq"\nprice_in_per_m = 5.0\n', encoding="utf-8")
+    s = load_settings(path)
+    assert s.prices_for("coder", "groq").price_in_per_m == 5.0
+    assert s.prices_for("planner", "groq").price_in_per_m == 1.0  # no role model: the provider's prices
+    assert s.prices_for("planner") is None
+
+
+def test_error_text_in_events_is_redacted():
+    from v2.usage_proxy import _short
+    text = _short(b'{"error": {"message": "see https://user:pw@example.com/x?key=SECRET for details"}}')
+    assert "SECRET" not in text and "pw@" not in text and "https://example.com/x" in text

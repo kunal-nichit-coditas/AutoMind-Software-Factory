@@ -277,3 +277,18 @@ def test_metrics_takes_latest_of_gate_result_and_tests_result():
               ev(1, "gate_result", id="T01", ok=True, available=True, passed=6, failed=1),
               ev(2, "gate_result", id="T02", ok=True, available=False, passed=0, failed=0)]
     assert metrics(events, settings(), 10.0)["tests"] == {"available": True, "passed": 6, "failed": 1}
+
+
+@pytest.mark.parametrize("error", [TimeoutError("timed out"),
+                                   reporter_module.urllib.error.URLError(TimeoutError("timed out"))])
+def test_socket_timeout_is_reported_as_timeout(tmp_path, monkeypatch, error):
+    cfg = settings("http://127.0.0.1:1/r")
+    run = make_run(tmp_path, cfg)
+    rep = Reporter(cfg, run)
+
+    def boom(self, payload, timeout):
+        raise error
+
+    monkeypatch.setattr(Reporter, "_post", boom)
+    assert rep.send() is False
+    assert [e["error"] for e in run.log.since(0) if e["type"] == "report_sent"] == ["timeout"]

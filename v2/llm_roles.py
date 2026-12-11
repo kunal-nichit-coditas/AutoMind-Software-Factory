@@ -1,28 +1,11 @@
 """Role-based Ask: an `llm.Ask` that talks to a model role through the usage proxy."""
-import re
-
 import openai
 
 import llm
+from v2.reasoning import strip_reasoning
 from v2.usage_proxy import UsageProxy
 
 OVERLOAD_STATUSES = (500, 502, 503, 504)
-REASONING_TAGS = "think|thinking|thought|reasoning"
-_CLOSED_BLOCK = re.compile(rf"<({REASONING_TAGS})>.*?</\1>", re.IGNORECASE | re.DOTALL)
-_UNCLOSED_LEADING = re.compile(rf"\A\s*<({REASONING_TAGS})>.*?(?:\n\s*\n|\Z)", re.IGNORECASE | re.DOTALL)
-
-
-def strip_reasoning(text: str) -> str:
-    """Remove inline reasoning (<think>, <thinking>, <thought>, <reasoning>) that open-weight models emit.
-
-    A reply that starts with an unclosed tag loses everything up to the first blank line, but only
-    when something follows; otherwise the text is kept rather than returning an empty reply.
-    """
-    cleaned = _CLOSED_BLOCK.sub("", text)
-    unclosed = _UNCLOSED_LEADING.sub("", cleaned, count=1)
-    if unclosed.strip():
-        cleaned = unclosed
-    return cleaned.strip()
 
 
 def make_role_ask(proxy: UsageProxy, role: str, model: str) -> llm.Ask:

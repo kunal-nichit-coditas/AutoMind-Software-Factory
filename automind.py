@@ -31,13 +31,12 @@ from v2.orchestrator import run_v2
 from v2.reporter import Reporter
 from v2.repo import GitError, GitHub, current_branch, git, prepare_workspace
 from v2.runctx2 import RunV2
-from v2.settings import Settings, load_settings
+from v2.settings import ROLES, Settings, load_settings
 from v2.tasks import Task
 from v2.usage_proxy import UsageProxy
 
 ROOT = Path(__file__).resolve().parent
 WORKSPACES = ROOT / "workspaces"
-ROLES = ("scout", "planner", "coder", "reviewer")
 PROBLEM_FETCH_TIMEOUT_S = 30
 FAKE_DELAY_S = 1.0  # per scripted model call with --fake, so a person can follow along
 FAKE_PROBLEM = "Add a mul(a, b) function to calc.py that multiplies two numbers."
