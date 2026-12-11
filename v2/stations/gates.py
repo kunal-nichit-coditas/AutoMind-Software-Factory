@@ -119,7 +119,7 @@ def run_gates(run: RunV2, task: Task, info: CodebaseInfo, base: str) -> GateResu
     # --- Gate 5: no new test failures, no tests gone, compared with the baseline -----------------
     test_required = info.tests_available and not task.no_test
     if info.tests_available:
-        result.tests_ok, reason, output = _check_tests(run, info, result)
+        result.tests_ok, reason, output = check_tests(run, info, result)
         if not result.tests_ok:
             problems.append(f"Tests failed ({reason}):\n{_tail(output)}")
     else:
@@ -137,7 +137,7 @@ def run_gates(run: RunV2, task: Task, info: CodebaseInfo, base: str) -> GateResu
     return _finish(run, task, result, _notes(result, lint_blocks, test_required, deleted_tests))
 
 
-def _check_tests(run: RunV2, info: CodebaseInfo, result: GateResult) -> tuple[bool, str, str]:
+def check_tests(run: RunV2, info: CodebaseInfo, result: GateResult) -> tuple[bool, str, str]:
     """Run the tests; return (ok, reason, output). Fills result.new_failures.
 
     A non-zero exit passes only when it is explained by failures that were already failing at baseline.

@@ -111,6 +111,20 @@ def commit_all(repo: Path, message: str, exclude: list[str] | None = None) -> st
     return git(["rev-parse", "HEAD"], repo)
 
 
+def commit_paths(repo: Path, paths: list[str], message: str, force: list[str] | None = None) -> str | None:
+    """Commit only `paths` (ignored files stay out), plus `force` paths even when ignored; None if nothing changed."""
+    git(["add", "-A", "--", *paths], repo)
+    if force:
+        git(["add", "-f", "--", *force], repo)
+    if not git(["diff", "--cached", "--name-only"], repo):
+        return None
+    if TRAILER not in message:
+        message = f"{message.rstrip()}\n\n{TRAILER}"
+    identity = [] if git(["config", "user.email"], repo, check=False) else FALLBACK_IDENTITY
+    git([*identity, "commit", "-m", message], repo)
+    return git(["rev-parse", "HEAD"], repo)
+
+
 def tracked_files(repo: Path, ref: str) -> list[str]:
     """Every file path in commit `ref`."""
     out = git(["-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", ref], repo)
@@ -170,9 +184,10 @@ def changed_files(repo: Path, base: str) -> list[str]:
     return [line for line in out.splitlines() if line]
 
 
-def diff(repo: Path, base: str, max_chars: int = 60000) -> str:
-    """Unified diff of HEAD against `base`, truncated to max_chars."""
-    text = git(["diff", f"{base}...HEAD"], repo)
+def diff(repo: Path, base: str, max_chars: int = 60000, skip: str | None = None) -> str:
+    """Unified diff of HEAD against `base` (without the `skip` folder), truncated to max_chars."""
+    only = ["--", ".", f":(exclude){skip}"] if skip else []
+    text = git(["diff", f"{base}...HEAD", *only], repo)
     if len(text) > max_chars:
         return text[:max_chars] + "\n... [diff truncated]"
     return text

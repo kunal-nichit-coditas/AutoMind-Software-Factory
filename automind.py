@@ -1,0 +1,246 @@
+"""AutoMind v2 command line: point the factory at an existing repo and a problem, and walk away.
+
+    python automind.py run --repo <git URL or path> --problem <file|URL|text> [--fork] [--config factory.toml]
+                           [--ui] [--auto] [--fake]
+    python automind.py change-request --repo <path> "also support division"
+    python automind.py replay <repo>/.factory [--ui] [--speed 2]
+"""
+from __future__ import annotations
+
+import argparse
+import shutil
+import stat
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+import config
+import events
+from factory import positive_float, terminal_question
+from v2.inbox import submit_to_repo
+from v2.repo import GitError, git, prepare_workspace
+from v2.settings import Settings, load_settings
+
+ROOT = Path(__file__).resolve().parent
+WORKSPACES = ROOT / "workspaces"
+ROLES = ("scout", "planner", "coder", "reviewer")
+PROBLEM_FETCH_TIMEOUT_S = 30
+FAKE_DELAY_S = 1.0  # per scripted model call with --fake, so a person can follow along
+FAKE_PROBLEM = "Add a mul(a, b) function to calc.py that multiplies two numbers."
+
+
+# ---------------------------------------------------------------- inputs
+
+def read_problem(value: str) -> str:
+    """`--problem` is an http(s) URL (fetched), a path to a file, or the problem text itself."""
+    if value.startswith(("http://", "https://")):
+        with urllib.request.urlopen(value, timeout=PROBLEM_FETCH_TIMEOUT_S) as response:
+            return response.read().decode("utf-8", errors="replace")
+    try:
+        path = Path(value)
+        if path.is_file():
+            return path.read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):  # text that cannot be a path
+        pass
+    return value
+
+
+def missing_model_config(settings: Settings, config_path: Path) -> str | None:
+    """A clear message when a role has no model or its API key is not set; None when all is well."""
+    for role in ROLES:
+        try:
+            model = settings.role(role)
+        except KeyError:
+            return (f"No model configured for role '{role}' in {config_path}. "
+                    "Copy factory.example.toml to factory.toml and fill in [models.default] (or one per role).")
+        if not config.get_env(model.key_env):
+            return (f"API key {model.key_env} (for role '{role}') is not set. Put it in .env "
+                    f"(e.g. OPENWEIGHT_API_KEY=...) or the environment; see {config_path}.")
+    return None
+
+
+def uncommitted_changes(repo: Path) -> bool:
+    """True when the repo has work a task's clean-up would throw away (the factory's own folder aside)."""
+    return git(["status", "--porcelain", "--", ".", ":(exclude).factory"], repo, check=False) != ""
+
+
+# ---------------------------------------------------------------- run
+
+def cmd_run(args: argparse.Namespace) -> int:
+    from v2.orchestrator import run_v2
+
+    if args.ui:
+        print("The live dashboard arrives in Task 13; running headless for now.")
+    if args.fake:
+        return run_fake(args)
+    if not args.repo or not args.problem:
+        print("run needs --repo and --problem (or --fake for a scripted practice run)")
+        return 2
+
+    config_path = Path(args.config)
+    settings = load_settings(config_path)
+    problem_message = missing_model_config(settings, config_path)
+    if problem_message:  # checked before the repo is touched
+        print(problem_message)
+        return 2
+    try:
+        problem = read_problem(args.problem)
+    except OSError as error:  # an unreachable URL (urllib's errors are OSErrors)
+        print(f"could not fetch the problem statement: {error}")
+        return 2
+
+    try:
+        repo = prepare_workspace(args.repo, args.fork, WORKSPACES)
+    except GitError as error:
+        print(f"could not prepare the repo: {error}")
+        return 2
+    if uncommitted_changes(repo):
+        print(f"{repo} has uncommitted changes; commit or stash them first (the factory cleans the working tree).")
+        return 2
+
+    from events import EventLog
+    from v2.engine import AiderEngine
+    from v2.llm_roles import make_role_ask
+    from v2.repo import GitHub
+    from v2.usage_proxy import UsageProxy
+
+    proxy = UsageProxy({role: settings.role(role) for role in ROLES}, EventLog(None, echo=False))
+    proxy.start()
+    try:
+        asks = {role: make_role_ask(proxy, role, settings.role(role).model) for role in ROLES}
+        github = GitHub() if settings.git.use_github_prs else None
+        status = run_v2(repo, problem, settings, asks, AiderEngine(settings, proxy), github,
+                        human=None if args.auto else terminal_question, reporter=None, proxy=proxy)
+    finally:
+        proxy.stop()
+    print(f"Final status: {status}  (report: {repo / '.factory' / 'REPORT.md'})")
+    return 0 if status == "DONE" else 1
+
+
+def run_fake(args: argparse.Namespace) -> int:
+    """A scripted rehearsal: a fresh practice repo, a fake model and a fake coder. No keys, no network."""
+    from v2.orchestrator import run_v2
+
+    repo = make_practice_repo(WORKSPACES / "fake-practice")
+    asks = {role: _slowed(ask) for role, ask in fake_asks().items()}
+    settings = load_settings(Path(args.config)) if args.config and Path(args.config).exists() else Settings()
+    settings.git.merge_final = True
+    status = run_v2(repo, read_problem(args.problem) if args.problem else FAKE_PROBLEM, settings, asks,
+                    fake_engine(), github=None, human=None)
+    print(f"Final status: {status}  (report: {repo / '.factory' / 'REPORT.md'})")
+    return 0 if status == "DONE" else 1
+
+
+def make_practice_repo(folder: Path) -> Path:
+    """Recreate the practice repo (a tiny calculator with tests) under `folder`."""
+    from tests.v2.fixtures import make_python_repo
+
+    if folder.exists():
+        shutil.rmtree(folder, onexc=_make_writable_and_retry)  # git marks some object files read-only
+    return make_python_repo(folder)
+
+
+def _make_writable_and_retry(function, path, _error) -> None:
+    Path(path).chmod(stat.S_IWRITE)
+    function(path)
+
+
+def fake_asks() -> dict:
+    """One scripted model for every role, replying per station."""
+    import json
+
+    from tests.fakes import FakeLLM
+
+    spec = ("## Goal\nAdd mul(a, b) to calc.py.\n\n## Acceptance criteria\n1. AC1: mul(2, 3) returns 6\n\n"
+            "## Assumptions\n- Integers only.\n\n## Out of scope\n- Division.\n")
+    plan = json.dumps([{"id": "T01", "title": "Add mul", "goal": "Add mul(a, b) to calc.py with a test.",
+                        "files_to_edit": ["calc.py", "test_mul.py"], "files_to_read": ["calc.py"],
+                        "acs": ["AC1"], "test_expectation": "test_mul in test_mul.py", "no_test": False,
+                        "depends_on": []}])
+    fake = FakeLLM({
+        "scout": ["## Overview\nA tiny calculator.\n## Conventions\nsnake_case; pytest tests in test_*.py\n"],
+        "spec": [spec], "plan": [plan],
+        "review": ["mul is correct and tested.\nVERDICT: APPROVE"],
+        "accept": ['{"AC1": true, "notes": "mul(2, 3) == 6 is tested"}'],
+    })
+    return {role: fake for role in ROLES}
+
+
+def fake_engine():
+    from tests.v2.fake_engine import FakeEngine
+
+    code = ("def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n\n\n"
+            "def mul(a, b):\n    return a * b\n")
+    test = "from calc import mul\n\n\ndef test_mul():\n    assert mul(2, 3) == 6\n"
+    return FakeEngine({"T01": [{"calc.py": code, "test_mul.py": test}]})
+
+
+def _slowed(ask):
+    def slowed(station: str, system: str, prompt: str) -> str:
+        time.sleep(FAKE_DELAY_S)
+        return ask(station, system, prompt)
+    return slowed
+
+
+# ---------------------------------------------------------------- change request, replay
+
+def cmd_change_request(args: argparse.Namespace) -> int:
+    cr_id = submit_to_repo(Path(args.repo), args.text)
+    print(f"Submitted {cr_id}; the factory applies it before its next task.")
+    return 0
+
+
+def cmd_replay(args: argparse.Namespace) -> int:
+    """Replay `<repo>/.factory/events.jsonl` (the folder or the repo may be given) in the terminal."""
+    from replay import replay
+
+    folder = Path(args.dir)
+    if not (folder / "events.jsonl").is_file() and (folder / ".factory" / "events.jsonl").is_file():
+        folder = folder / ".factory"
+    if args.ui:
+        print("The live dashboard arrives in Task 13; replaying in the terminal for now.")
+    try:
+        status = replay(folder, events.EventLog(None, echo=True), args.speed)
+    except FileNotFoundError as error:
+        print(error)
+        return 1
+    print(f"Final status: {status}")
+    return 0 if status == "DONE" else 1
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv: list[str] | None = None) -> int:
+    if getattr(sys.stdout, "reconfigure", None):
+        sys.stdout.reconfigure(errors="replace")
+    parser = argparse.ArgumentParser(description="AutoMind: an AI software factory for existing repos.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="run the factory on a repo")
+    run.add_argument("--repo", help="git URL or local path")
+    run.add_argument("--problem", help="problem statement: a file, an http(s) URL or the text itself")
+    run.add_argument("--fork", action="store_true", help="fork a GitHub repo (gh) instead of cloning it")
+    run.add_argument("--config", default="factory.toml", help="settings file (default factory.toml)")
+    run.add_argument("--ui", action="store_true", help="show the live dashboard")
+    run.add_argument("--auto", action="store_true", help="never ask a human; assume instead")
+    run.add_argument("--fake", action="store_true", help="scripted rehearsal on a practice repo (no models)")
+    run.set_defaults(handler=cmd_run)
+
+    change = sub.add_parser("change-request", help="send a change request to a running factory")
+    change.add_argument("--repo", required=True, help="the repo the factory is working on")
+    change.add_argument("text", help="what should change")
+    change.set_defaults(handler=cmd_change_request)
+
+    replay_cmd = sub.add_parser("replay", help="replay a finished run")
+    replay_cmd.add_argument("dir", help="<repo>/.factory (or the repo)")
+    replay_cmd.add_argument("--ui", action="store_true", help="replay in the dashboard")
+    replay_cmd.add_argument("--speed", type=positive_float, default=1.0, help="replay speed (more than 0)")
+    replay_cmd.set_defaults(handler=cmd_replay)
+
+    args = parser.parse_args(argv)
+    return args.handler(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

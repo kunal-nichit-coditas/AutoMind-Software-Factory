@@ -1,0 +1,240 @@
+"""The v2 orchestrator: one hands-off run, from an existing repo and a problem statement to a final PR.
+
+    scout → spec → plan → [ change requests? → task → task → ... ] → accept (→ one follow-up loop) → deliver
+
+`run_v2` below reads top to bottom as that cycle. Every station lives in `v2/stations/`; the per-task
+loop (code → gates → review → merge) lives in `v2/taskloop.py`.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from factory import NO_HUMAN_FEEDBACK, HumanAsk
+from llm import Ask
+from stations.s1_spec import blocker_question
+from v2.engine import CodeEngine
+from v2.inbox import ChangeInbox
+from v2.repo import GitHub, commit_paths, default_branch, exclude_locally, start_branch
+from v2.runctx2 import RunV2
+from v2.settings import Settings
+from v2.stations.accept import AcceptResult, ac_lines, accept
+from v2.stations.change import apply_change
+from v2.stations.deliver import EVENT_LOG, build_report, deliver
+from v2.stations.plan2 import make_tasks
+from v2.stations.scout import CodebaseInfo, scout
+from v2.stations.spec2 import make_spec
+from v2.taskloop import run_task
+from v2.tasks import Task, save_tasks
+
+MAX_QUESTIONS = 2          # blocker questions to the human before giving up
+MAX_CONSECUTIVE_CRASHES = 2  # a model or tool that keeps crashing: stop starting tasks
+MAX_FOLLOW_UPS = 2         # follow-up tasks for acceptance criteria that are not met
+GIVE_UP_DEPENDENCY = ("failed", "skipped", "cancelled")
+
+
+@dataclass
+class RunRecord:
+    """What the run knows so far; the crash path writes its report from this."""
+    problem: str
+    default: str = ""
+    spec: str = ""
+    tasks: list[Task] = field(default_factory=list)
+    acceptance: AcceptResult | None = None
+
+
+def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask], engine: CodeEngine,
+           github: GitHub | None, human: HumanAsk | None, reporter=None, *, run_id: str | None = None,
+           echo: bool = True, proxy=None, change_url: str = "") -> str:
+    """Run the whole factory on `repo_dir`; returns DONE, PARTIAL, FAILED or BLOCKED (CRASHED re-raises)."""
+    run = RunV2.create(Path(repo_dir), settings, asks, human=human, echo=echo, run_id=run_id)
+    if proxy is not None:
+        proxy.log = run.log  # every model call's token usage lands in this run's event log
+    record = RunRecord(problem)
+
+    with _crash_guard(run, record, reporter):
+        # --- Phase 1: an integration branch from the default branch; main is never touched -------
+        record.default = default_branch(run.repo)
+        start_branch(run.repo, run.integration_branch, record.default)
+        exclude_locally(run.repo, [EVENT_LOG])  # the event log is committed once, by Deliver
+
+        # --- Phase 2: Scout reads the codebase and runs the baseline -----------------------------
+        info = scout(run, engine)
+        _notify(reporter)
+
+        # --- Phase 3: Spec, asking the human only on a BLOCKER ------------------------------------
+        record.spec = _spec_without_blockers(run, problem, info)
+        _notify(reporter)
+        if blocker_question(record.spec) is not None:
+            return deliver(run, "BLOCKED", problem, record.spec, [], None, record.default, github)
+
+        # --- Phase 4: Plan, then put the factory's notes on the integration branch ----------------
+        record.tasks = make_tasks(run, record.spec, info)
+        commit_paths(run.repo, [".factory"], "chore(factory): codebase notes, spec and task plan")
+        _notify(reporter)
+
+        # --- Phase 5: the tasks, one at a time, change requests checked before each ---------------
+        inbox = ChangeInbox(run, change_url)
+        _work_through_tasks(run, record, engine, info, github, inbox, reporter)
+
+        # --- Phase 6: Accept; failing criteria get one follow-up loop if time allows ---------------
+        if any(t.status == "done" for t in record.tasks):
+            record.acceptance = accept(run, record.spec, info, run.integration_branch, record.default)
+            _notify(reporter)
+            if record.acceptance.failed_acs() and not run.deadline_passed():
+                record.tasks += _follow_up_tasks(run, record)
+                save_tasks(run, record.tasks)
+                _work_through_tasks(run, record, engine, info, github, inbox, reporter)
+                record.acceptance = accept(run, record.spec, info, run.integration_branch, record.default)
+                _notify(reporter)
+        else:
+            run.log.emit("decision", text="no task finished → nothing to accept")
+
+        # --- Phase 7: Deliver: report, final commit, final PR ------------------------------------
+        status = final_status(record.tasks, record.acceptance)
+        status = deliver(run, status, problem, record.spec, record.tasks, record.acceptance, record.default, github)
+        _notify(reporter)
+        return status
+
+
+# ------------------------------------------------------------------ phases in detail
+
+def _spec_without_blockers(run: RunV2, problem: str, info: CodebaseInfo) -> str:
+    """Write the spec; on `BLOCKER:` ask the human (at most twice), or assume when nobody answers.
+
+    Returns the last spec; it still starts with `BLOCKER:` when the run is blocked.
+    """
+    spec = make_spec(run, problem, info)
+    attempt, questions = 1, 0
+    while (question := blocker_question(spec)) is not None:
+        if questions >= MAX_QUESTIONS:
+            run.log.emit("decision", text=f"still blocked after {questions} answers → BLOCKED")
+            break
+        answer = run.ask_human(question)
+        questions += 1
+        attempt += 1
+        if answer is None:  # no human (or --auto): decide, and record the assumptions in the spec
+            spec = make_spec(run, problem, info, feedback=NO_HUMAN_FEEDBACK, attempt=attempt)
+            if blocker_question(spec) is not None:
+                run.log.emit("decision", text="spec still blocked even with assumptions → BLOCKED")
+            break
+        spec = make_spec(run, problem, info, feedback=f"Answer from the human: {answer}", attempt=attempt)
+    return spec
+
+
+def _work_through_tasks(run: RunV2, record: RunRecord, engine: CodeEngine, info: CodebaseInfo,
+                        github: GitHub | None, inbox: ChangeInbox, reporter) -> None:
+    """Run every pending task in order. Before each one (and once after the last), apply change requests."""
+    run.log.emit("stage", name="tasks")
+    crashes_in_a_row = 0
+    while True:
+        _apply_change_requests(run, record, inbox, info, reporter)
+        task = next((t for t in record.tasks if t.status == "pending"), None)
+        if task is None:
+            return
+        if run.deadline_passed():
+            return _skip_pending(run, record.tasks, "deadline passed")
+        if crashes_in_a_row >= MAX_CONSECUTIVE_CRASHES:
+            return _skip_pending(run, record.tasks, "stopping: repeated crashes")
+
+        blocker = next((d for d in task.depends_on if _status_of(record.tasks, d) in GIVE_UP_DEPENDENCY), None)
+        if blocker:
+            _skip(run, record.tasks, task, f"depends on {blocker}, which was {_status_of(record.tasks, blocker)}")
+            continue
+
+        seen = len(run.log.since(0))
+        status = run_task(run, task, engine, info, run.integration_branch, github, tasks=record.tasks)
+        crashed = status == "failed" and any(e["type"] == "decision" and f"{task.id}: crashed" in e.get("text", "")
+                                             for e in run.log.since(seen))
+        crashes_in_a_row = crashes_in_a_row + 1 if crashed else 0
+        _notify(reporter)
+
+
+def _apply_change_requests(run: RunV2, record: RunRecord, inbox: ChangeInbox, info: CodebaseInfo, reporter) -> None:
+    """Fold every waiting change request into the spec and the task list."""
+    for cr_id, text in inbox.poll():
+        record.spec, record.tasks = apply_change(run, cr_id, text, record.spec, record.tasks, info)
+        inbox.mark_done(cr_id)
+        _notify(reporter)
+
+
+def _follow_up_tasks(run: RunV2, record: RunRecord) -> list[Task]:
+    """At most two new tasks for the acceptance criteria the reviewer found unmet."""
+    failed = record.acceptance.failed_acs()
+    groups = [failed] if len(failed) == 1 else [failed[:len(failed) // 2], failed[len(failed) // 2:]]
+    texts = ac_lines(record.spec)
+    number = max((int(t.id[1:]) for t in record.tasks if t.id[1:].isdigit()), default=0) + 1
+    readable = sorted({p for t in record.tasks if t.status == "done" for p in t.files_to_edit
+                       if (run.repo / p).is_file()})
+    new = []
+    for group in groups[:MAX_FOLLOW_UPS]:
+        criteria = "\n".join(f"- {texts.get(ac, ac)}" for ac in group)
+        new.append(Task(
+            id=f"T{number:02d}", title=f"Follow-up: meet {', '.join(group)}",
+            goal=(f"The acceptance check found these criteria not met yet:\n{criteria}\n\n"
+                  f"Reviewer notes: {record.acceptance.notes or '(none)'}\n\nMake them pass."),
+            files_to_edit=[], files_to_read=readable, acs=[texts.get(ac, ac) for ac in group],
+            test_expectation=f"A test that proves {', '.join(group)}."))
+        number += 1
+    run.log.emit("decision", text=f"acceptance: {', '.join(failed)} not met → follow-up task(s) "
+                                  f"{[t.id for t in new]}")
+    return new
+
+
+def final_status(tasks: list[Task], acceptance: AcceptResult | None) -> str:
+    """DONE: every AC met and tests ok. PARTIAL: some task done. FAILED: nothing done."""
+    done = [t for t in tasks if t.status == "done"]
+    if not done:
+        return "FAILED"
+    if acceptance is not None and acceptance.tests_ok:
+        acs_met = all(acceptance.acs.values()) if acceptance.acs else len(done) == len(tasks)
+        if acs_met:
+            return "DONE"
+    return "PARTIAL"
+
+
+# ------------------------------------------------------------------ helpers
+
+def _status_of(tasks: list[Task], task_id: str) -> str:
+    return next((t.status for t in tasks if t.id == task_id), "unknown")
+
+
+def _skip(run: RunV2, tasks: list[Task], task: Task, reason: str) -> None:
+    task.status = "skipped"
+    task.notes = reason
+    save_tasks(run, tasks)
+    run.log.emit("decision", text=f"{task.id}: {reason} → skipped")
+    run.log.emit("task_finished", id=task.id, status="skipped")
+
+
+def _skip_pending(run: RunV2, tasks: list[Task], reason: str) -> None:
+    run.log.emit("decision", text=f"{reason} → no more tasks are started")
+    for task in [t for t in tasks if t.status == "pending"]:
+        _skip(run, tasks, task, reason)
+
+
+def _notify(reporter) -> None:
+    if reporter is not None:
+        reporter.notify()
+
+
+@contextmanager
+def _crash_guard(run: RunV2, record: RunRecord, reporter):
+    """Start/stop the reporter; on an unexpected exception log CRASHED, write REPORT.md, re-raise."""
+    if reporter is not None:
+        reporter.start()
+    try:
+        yield
+    except Exception as error:
+        run.log.emit("decision", text=f"run crashed: {type(error).__name__}: {error}")
+        run.log.emit("run_finished", status="CRASHED")
+        try:
+            run.save("REPORT.md", build_report(run, "CRASHED", record.problem, record.spec, record.tasks,
+                                               record.acceptance, None))
+        except Exception as report_error:  # best effort: never hide the original crash
+            run.log.emit("decision", text=f"could not write REPORT.md: {report_error}")
+        raise
+    finally:
+        if reporter is not None:
+            reporter.stop()
