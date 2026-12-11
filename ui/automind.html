@@ -1,0 +1,822 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoMind</title>
+<style>
+  /* One page, no external files. Sized for a projector: nothing smaller than 18px. */
+  :root {
+    --bg: #f3f4f6;
+    --panel: #ffffff;
+    --ink: #17202c;
+    --muted: #586273;
+    --line: #c9ced6;
+    --soft: #e4e7ec;
+
+    --run: #1d4ed8;   --run-bg: #e8f0ff;
+    --pass: #15803d;  --pass-bg: #e7f7ed;
+    --fail: #b91c1c;  --fail-bg: #fdecec;
+    --you: #b45309;   --you-bg: #fff3dd;
+    --skip: #6b7280;  --skip-bg: #eef0f3;
+  }
+  * { box-sizing: border-box; }
+  html { font-size: 20px; }
+  body {
+    margin: 0; padding: 20px 32px 40px;
+    background: var(--bg); color: var(--ink);
+    font-family: "Segoe UI", system-ui, -apple-system, Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.4;
+  }
+  h1, h2, h3, p { margin: 0; }
+  button { font: inherit; cursor: pointer; }
+  button:disabled { cursor: default; opacity: 0.55; }
+  pre, code, textarea, .mono { font-family: Consolas, "Cascadia Mono", Menlo, monospace; }
+  a { color: var(--run); }
+  [hidden] { display: none !important; }
+
+  /* ---------- header */
+  header { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+  header h1 { font-size: 34px; letter-spacing: 0.3px; }
+  .runid { font-size: 20px; color: var(--muted); }
+  .repo { font-size: 20px; color: var(--muted); max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pill { padding: 4px 18px; border-radius: 999px; font-size: 20px; font-weight: 700; background: var(--soft); color: var(--muted); }
+  .pill.RUNNING { background: var(--run-bg); color: var(--run); }
+  .pill.WAITING { background: var(--you); color: #fff; }
+  .pill.DONE { background: var(--pass); color: #fff; }
+  .pill.PARTIAL { background: #0f766e; color: #fff; }
+  .pill.FAILED { background: var(--fail); color: #fff; }
+  .pill.BLOCKED { background: var(--you); color: #fff; }
+  .pill.CRASHED { background: #7e22ce; color: #fff; }
+  .replay-badge { padding: 4px 14px; border-radius: 6px; font-size: 20px; font-weight: 800; letter-spacing: 2px; background: #6d28d9; color: #fff; }
+  .clock { margin-left: auto; font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .offline { color: var(--fail); font-weight: 600; font-size: 18px; }
+  .problem {
+    margin-top: 8px; font-size: 20px; color: var(--muted);
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .problem b { color: var(--ink); }
+
+  /* ---------- final banner */
+  .banner { margin-top: 16px; padding: 16px 24px; border-radius: 12px; color: #fff; display: flex; align-items: center; gap: 22px; flex-wrap: wrap; }
+  .banner .status { font-size: 34px; font-weight: 800; letter-spacing: 0.5px; }
+  .banner .why { font-size: 22px; flex: 1 1 400px; }
+  .banner a, .banner button {
+    padding: 6px 18px; font-size: 20px; font-weight: 700; border-radius: 8px;
+    border: 2px solid #fff; background: rgba(255, 255, 255, 0.15); color: #fff; text-decoration: none;
+  }
+  .banner.DONE { background: var(--pass); }
+  .banner.PARTIAL { background: #0f766e; }
+  .banner.FAILED { background: var(--fail); }
+  .banner.BLOCKED { background: var(--you); }
+  .banner.CRASHED { background: #7e22ce; }
+
+  /* ---------- a question for the person (only on a spec BLOCKER) */
+  .question-box { margin-top: 16px; padding: 18px 24px; border-radius: 12px; background: var(--you-bg); border: 3px solid var(--you); }
+  .question-box h2 { font-size: 28px; color: var(--you); }
+  .question-box .q { font-size: 24px; font-weight: 600; margin: 8px 0 12px; white-space: pre-wrap; }
+  textarea {
+    width: 100%; min-height: 84px; font-size: 20px; padding: 10px 12px; resize: vertical;
+    border: 2px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink);
+  }
+  textarea:focus { outline: none; border-color: var(--run); }
+  .actions { display: flex; gap: 14px; margin-top: 10px; align-items: center; flex-wrap: wrap; }
+  .btn { padding: 8px 24px; font-size: 20px; font-weight: 700; border-radius: 10px; border: none; color: #fff; background: var(--run); }
+  .btn.you { background: var(--you); }
+  .note { font-size: 18px; color: var(--muted); }
+  .note.error { color: var(--fail); font-weight: 600; }
+
+  /* ---------- stage row */
+  .stages { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 34px; margin-top: 18px; }
+  .stage {
+    position: relative; text-align: left; background: var(--panel); color: var(--ink);
+    border: 3px solid var(--line); border-radius: 12px; padding: 10px 14px; min-height: 92px;
+    display: flex; flex-direction: column; gap: 2px; transition: background-color 0.4s, border-color 0.4s;
+  }
+  .stage:not(:last-child)::after {
+    content: "→"; position: absolute; top: 50%; right: -30px; transform: translateY(-50%);
+    font-size: 28px; font-weight: 700; color: var(--muted); pointer-events: none;
+  }
+  .stage .name { font-size: 24px; font-weight: 700; }
+  .stage .state { font-size: 19px; font-weight: 600; color: var(--muted); }
+  .stage.running { border-color: var(--run); background: var(--run-bg); animation: pulse 1.6s ease-out infinite; }
+  .stage.running .state { color: var(--run); }
+  .stage.passed { border-color: var(--pass); background: var(--pass-bg); }
+  .stage.passed .state { color: var(--pass); }
+  .stage.failed { border-color: var(--fail); background: var(--fail-bg); }
+  .stage.failed .state { color: var(--fail); }
+  .stage.you { border-color: var(--you); background: var(--you-bg); }
+  .stage.you .state { color: var(--you); }
+  .stage.selected, .card.selected { outline: 4px solid var(--ink); outline-offset: 3px; }
+  .stage:focus-visible, .card:focus-visible { outline: 4px dashed var(--run); outline-offset: 3px; }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(29, 78, 216, 0.45); } 100% { box-shadow: 0 0 0 12px rgba(29, 78, 216, 0); } }
+
+  /* ---------- metrics bar */
+  .metrics { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 12px; margin-top: 18px; }
+  .metric { background: var(--panel); border: 2px solid var(--soft); border-radius: 12px; padding: 8px 14px; }
+  .metric .label { font-size: 18px; color: var(--muted); }
+  .metric .value { font-size: 30px; font-weight: 800; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .metric .sub { font-size: 18px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .good { color: var(--pass); }
+  .bad { color: var(--fail); }
+
+  /* ---------- main area */
+  .main { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 4fr) minmax(0, 3fr); gap: 20px; margin-top: 18px; }
+  @media (max-width: 1400px) { .main { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); } .main .col.side { grid-column: 1 / -1; } }
+  @media (max-width: 1000px) { .main { grid-template-columns: 1fr; } .metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+  .col { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+  .panel { background: var(--panel); border: 2px solid var(--soft); border-radius: 14px; padding: 14px 18px; min-width: 0; }
+  .panel h2 { font-size: 24px; margin-bottom: 10px; display: flex; align-items: baseline; gap: 12px; }
+  .panel h2 .count { font-size: 19px; color: var(--muted); font-weight: 600; }
+  .empty { color: var(--muted); font-size: 19px; padding: 6px 2px; }
+
+  /* task board */
+  .board { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
+  .card {
+    text-align: left; background: var(--panel); color: var(--ink); border: 2px solid var(--line);
+    border-left-width: 10px; border-radius: 10px; padding: 10px 14px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .card .top { display: flex; align-items: baseline; gap: 10px; }
+  .card .id { font-size: 22px; font-weight: 800; }
+  .card .status { margin-left: auto; font-size: 18px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; }
+  .card .title { font-size: 20px; font-weight: 600; }
+  .card .line { font-size: 18px; color: var(--muted); overflow-wrap: anywhere; }
+  .card.pending { border-color: var(--line); }
+  .card.running { border-color: var(--run); background: var(--run-bg); animation: pulse 1.6s ease-out infinite; }
+  .card.running .status { color: var(--run); }
+  .card.done { border-color: var(--pass); background: var(--pass-bg); }
+  .card.done .status { color: var(--pass); }
+  .card.failed { border-color: var(--fail); background: var(--fail-bg); }
+  .card.failed .status { color: var(--fail); }
+  .card.skipped, .card.cancelled { border-color: var(--skip); background: var(--skip-bg); border-style: dashed; }
+  .card.skipped .status, .card.cancelled .status { color: var(--skip); }
+  .card.cancelled .title { text-decoration: line-through; }
+
+  /* details viewer */
+  .tabs { display: flex; gap: 6px; border-bottom: 2px solid var(--soft); margin-bottom: 10px; flex-wrap: wrap; }
+  .tab { padding: 6px 16px; font-size: 19px; font-weight: 600; background: none; color: var(--muted); border: none; border-bottom: 4px solid transparent; margin-bottom: -2px; }
+  .tab.on { color: var(--ink); border-bottom-color: var(--run); }
+  .close { margin-left: auto; padding: 2px 14px; font-size: 18px; border: 2px solid var(--line); border-radius: 8px; background: #fff; color: var(--muted); }
+  pre {
+    margin: 0; padding: 10px 12px; background: #f6f7f9; border: 1px solid var(--soft); border-radius: 8px;
+    font-size: 18px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50vh; overflow: auto;
+  }
+  .goal { font-size: 19px; margin-bottom: 10px; white-space: pre-wrap; }
+
+  /* lists: change requests, human inputs, decisions */
+  .list { list-style: none; margin: 0; padding: 0; }
+  .list li { padding: 8px 4px 8px 12px; border-left: 5px solid transparent; font-size: 19px; overflow-wrap: anywhere; }
+  .list li + li { border-top: 1px solid #eef0f3; }
+  .list .meta { font-size: 18px; color: var(--muted); }
+  .list li.applied { border-left-color: var(--pass); }
+  .list li.received { border-left-color: var(--you); }
+  .cr-form { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+  .cr-form textarea { min-height: 70px; }
+  .feed { max-height: max(320px, calc(100vh - 600px)); overflow-y: auto; }  /* fits a 1080p screen */
+  .feed li { display: flex; gap: 12px; padding: 6px 4px 6px 10px; }
+  .feed time { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+  .feed li.bad { border-left-color: var(--fail); }
+  .feed li.good { border-left-color: var(--pass); }
+  .feed li.you { border-left-color: var(--you); }
+  .feed li.milestone { font-weight: 700; }
+
+  @media (prefers-reduced-motion: reduce) { .stage.running, .card.running { animation: none; } }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>AutoMind</h1>
+  <span id="replay" class="replay-badge" hidden>REPLAY</span>
+  <span id="pill" class="pill">Starting</span>
+  <span id="runid" class="runid"></span>
+  <span id="repo" class="repo mono"></span>
+  <span id="offline" class="offline" hidden>Lost contact with the factory, retrying…</span>
+  <span id="clock" class="clock"></span>
+</header>
+<p id="problem" class="problem" hidden><b>Problem: </b><span></span></p>
+
+<section id="banner" class="banner" hidden>
+  <span class="status"></span><span class="why"></span>
+  <button id="open-report" type="button">Open REPORT.md</button>
+  <a id="final-pr" target="_blank" rel="noopener noreferrer" hidden>Final PR ↗</a>
+</section>
+
+<section id="question" class="question-box" hidden></section>
+
+<nav class="stages" id="stages"></nav>
+
+<section class="metrics" id="metrics"></section>
+
+<div class="main">
+  <div class="col">
+    <section class="panel">
+      <h2>Tasks <span class="count" id="task-count"></span></h2>
+      <div class="board" id="board"></div>
+      <p class="empty" id="board-empty">The task board fills in once the Plan stage has split the work into tasks.</p>
+    </section>
+    <section class="panel" id="details" hidden>
+      <h2><span id="details-title"></span><button class="close" id="details-close" type="button">Close</button></h2>
+      <p class="goal" id="details-goal" hidden></p>
+      <div class="tabs" id="details-tabs"></div>
+      <div id="details-body"></div>
+    </section>
+  </div>
+  <div class="col">
+    <section class="panel">
+      <h2>Decisions</h2>
+      <ol class="list feed" id="feed"></ol>
+      <p class="empty" id="feed-empty">Every decision the factory takes appears here.</p>
+    </section>
+  </div>
+  <div class="col side">
+    <section class="panel">
+      <h2>Change requests <span class="count" id="cr-count"></span></h2>
+      <form class="cr-form" id="cr-form" autocomplete="off">
+        <textarea id="cr-text" maxlength="8000" placeholder="What should change? It is applied before the next task."></textarea>
+        <div class="actions"><button class="btn" id="cr-send" type="submit">Send change request</button><span class="note" id="cr-note"></span></div>
+      </form>
+      <ol class="list" id="cr-list"></ol>
+    </section>
+    <section class="panel">
+      <h2>Human inputs <span class="count" id="human-count"></span></h2>
+      <ol class="list" id="human-list"></ol>
+      <p class="empty" id="human-empty">None so far: the factory only asks a person when the spec is truly blocked.</p>
+    </section>
+  </div>
+</div>
+
+<script>
+"use strict";
+/* The page keeps one list of events and redraws everything from it (see derive()), so a refresh,
+   a second screen or a replay always shows the same picture. Data is only ever put on the page
+   as text (textContent), never as HTML. */
+
+const STAGES = [
+  { id: "scout",   name: "Scout",   file: "01-codebase.md" },
+  { id: "spec",    name: "Spec",    file: "02-spec.md" },
+  { id: "plan",    name: "Plan",    file: "tasks.md" },
+  { id: "tasks",   name: "Tasks",   file: "tasks.md" },
+  { id: "accept",  name: "Accept",  file: "acceptance.md" },
+  { id: "deliver", name: "Deliver", file: "REPORT.md" },
+];
+const STATUS_TEXT = {
+  DONE: "Every acceptance criterion is met and the tests pass.",
+  PARTIAL: "Some tasks were delivered; not every acceptance criterion is met.",
+  FAILED: "No task could be completed.",
+  BLOCKED: "The spec could not go on without an answer.",
+  CRASHED: "Something broke inside the factory. See the decisions and REPORT.md.",
+};
+const STAGE_TEXT = { waiting: "waiting", running: "working…", passed: "✓ done", failed: "✗ stopped", you: "✋ needs you" };
+const TASK_STATUSES = ["pending", "running", "done", "failed", "skipped", "cancelled"];
+
+let events = [];          // every event of the current run, in order
+let runNumber;            // the server's run number; a change means a new run
+let server = {};          // last /api/state answer
+let metrics = {};         // last /api/metrics answer
+let taskList = [];        // .factory/tasks.json (titles, goals, pending tasks)
+let taskListKey = null;   // which events the task list was last loaded for
+let selected = null;      // {kind: "stage"|"task"|"file", id}
+let detailsKey = null;    // what the details panel shows (reload only when it changes)
+let detailsTab = 0;
+let shownQuestion = null;
+let feedShown = -1;
+let crNote = { text: "", error: false };
+
+const $ = (id) => document.getElementById(id);
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  Object.assign(node, props);
+  for (const child of children) node.append(child);  // strings become text, never HTML
+  return node;
+}
+
+/* ------------------------------------------------------------ events → picture */
+
+function derive(evts) {
+  const s = {
+    runId: "", repo: "", replay: false, startT: null, lastT: null, finished: null, finalPr: null,
+    stage: null, reached: new Set(), tasks: new Map(), crs: new Map(), humans: [], waiting: null, feed: [],
+  };
+  const task = (id) => {
+    if (!s.tasks.has(id)) s.tasks.set(id, { id, title: "", status: "pending", attempts: 0, gate: null, pr: null });
+    return s.tasks.get(id);
+  };
+  const say = (e, text, kind = "") => s.feed.push({ t: e.t, text, kind });
+
+  for (const e of evts) {
+    if (s.startT === null) s.startT = e.t;
+    s.lastT = e.t;
+    switch (e.type) {
+      case "run_started":
+        Object.assign(s, { runId: e.run_id || "", repo: e.repo || "", replay: !!e.replay });
+        say(e, "run started", "milestone");
+        break;
+      case "stage":
+        s.stage = e.name;
+        s.reached.add(e.name);
+        say(e, "stage: " + e.name, "milestone");
+        break;
+      case "task_started": {
+        const t = task(e.id);
+        Object.assign(t, { status: "running", title: e.title || t.title, attempts: Math.max(t.attempts, e.attempt || 1) });
+        if ((e.attempt || 1) === 1) say(e, `${e.id} started: ${e.title || ""}`);
+        break;
+      }
+      case "gate_result":
+        task(e.id).gate = e;
+        break;
+      case "pr":
+        if (e.id === "final") s.finalPr = e;
+        else task(e.id).pr = e;
+        break;
+      case "task_finished":
+        task(e.id).status = e.status || "done";
+        say(e, `${e.id} ${e.status}`, e.status === "done" ? "good" : e.status === "failed" ? "bad" : "");
+        break;
+      case "change_request_received":
+        if (!s.crs.has(e.id)) s.crs.set(e.id, { id: e.id, text: e.text || "", source: e.source || "", applied: false, summary: "", t: e.t });
+        say(e, `change request ${e.id} received`, "you");
+        break;
+      case "change_request_applied": {
+        const cr = s.crs.get(e.id) || { id: e.id, text: "", source: "", t: e.t };
+        s.crs.set(e.id, Object.assign(cr, { applied: true, summary: e.summary || "" }));
+        say(e, `change request ${e.id} applied: ${e.summary || ""}`, "good");
+        break;
+      }
+      case "checkpoint_waiting":
+        s.waiting = e;
+        say(e, "blocked: waiting for a person to answer", "you");
+        break;
+      case "checkpoint_answered":
+        s.waiting = null;
+        break;
+      case "human_input":
+        s.waiting = null;
+        s.humans.push(e);
+        say(e, `human answered: ${e.answer}`, "you");
+        break;
+      case "decision": {
+        const text = e.text || "";
+        const judged = text.replace(/\b0 failed\b/g, "");   // "2 passed, 0 failed" is good news
+        const bad = /fail|crash|could not|refus|reverted|blocked|not met|skipped|CHANGES/i.test(judged);
+        const good = /passed|approve|merged|done/i.test(judged);
+        say(e, text, bad ? "bad" : good ? "good" : "");
+        break;
+      }
+      case "run_finished":
+        s.finished = e.status;
+        s.waiting = null;
+        say(e, "finished: " + e.status, "milestone");
+        break;
+    }
+  }
+  return s;
+}
+
+function stageState(s, id) {
+  if (s.waiting && id === "spec") return "you";
+  if (!s.reached.has(id)) return "waiting";
+  if (id !== s.stage) return "passed";
+  if (!s.finished) return "running";
+  return s.finished === "CRASHED" || (s.finished === "BLOCKED" && id === "spec") ? "failed" : "passed";
+}
+
+/* The board: tasks.json gives every planned task (pending ones too); events give the live status. */
+function boardTasks(s) {
+  const cards = [];
+  const seen = new Set();
+  for (const planned of taskList) {
+    const live = s.tasks.get(planned.id);
+    seen.add(planned.id);
+    // In a replay tasks.json is the final list, so its statuses would give the ending away.
+    const status = live ? live.status : (s.replay || server.replay ? "pending" : planned.status || "pending");
+    cards.push(Object.assign({}, live || { attempts: 0, gate: null, pr: null }, {
+      id: planned.id, title: (live && live.title) || planned.title, goal: planned.goal, status }));
+  }
+  for (const live of s.tasks.values()) if (!seen.has(live.id)) cards.push(live);
+  return cards;
+}
+
+/* ------------------------------------------------------------ drawing */
+
+function buildStages() {
+  for (const st of STAGES) {
+    const box = el("button", { className: "stage", type: "button", id: "stage-" + st.id },
+      el("span", { className: "name", textContent: st.name }), el("span", { className: "state" }));
+    box.addEventListener("click", () => select({ kind: "stage", id: st.id }));
+    $("stages").append(box);
+  }
+}
+
+function render() {
+  const s = derive(events);
+  const replay = s.replay || !!server.replay;
+  const running = !s.finished && (server.running || events.length > 0);
+
+  // header
+  $("replay").hidden = !replay;
+  const pill = $("pill");
+  const pillState = s.finished || (s.waiting ? "WAITING" : running ? "RUNNING" : "");
+  pill.className = "pill " + pillState;
+  pill.textContent = s.finished || (s.waiting ? "Needs you" : running ? "Running" : "Starting");
+  $("runid").textContent = s.runId ? "run " + s.runId : "";
+  $("repo").textContent = s.repo;
+  $("repo").title = s.repo;
+  if (s.startT) {
+    const live = !s.finished && !replay;
+    const end = live ? Math.max(s.lastT, Date.now() / 1000) : s.lastT;
+    $("clock").textContent = duration(end - s.startT);
+  } else {
+    $("clock").textContent = "";
+  }
+  const problem = server.default_request || "";
+  $("problem").hidden = !problem;
+  $("problem").querySelector("span").textContent = problem;
+  $("problem").title = problem;
+
+  for (const st of STAGES) {
+    const state = stageState(s, st.id);
+    const box = $("stage-" + st.id);
+    box.className = "stage " + state + (selected && selected.kind === "stage" && selected.id === st.id ? " selected" : "");
+    box.querySelector(".state").textContent = stageNote(s, st.id, state);
+  }
+
+  drawBanner(s);
+  drawQuestion(s, replay);
+  drawMetrics(s);
+  drawBoard(s);
+  drawChangeRequests(s, replay, running);
+  drawHumans(s);
+  drawFeed(s);
+  drawDetails(s);
+  refreshTaskList(s);
+}
+
+function stageNote(s, id, state) {
+  if (id === "tasks" && state !== "waiting") {
+    const all = boardTasks(s);
+    const done = all.filter((t) => t.status === "done").length;
+    return all.length ? `${STAGE_TEXT[state]} ${done}/${all.length}` : STAGE_TEXT[state];
+  }
+  return STAGE_TEXT[state];
+}
+
+function duration(seconds) {
+  const secs = Math.max(0, Math.round(seconds));
+  const h = Math.floor(secs / 3600), m = Math.floor((secs % 3600) / 60), r = secs % 60;
+  const mm = String(m).padStart(h ? 2 : 1, "0"), ss = String(r).padStart(2, "0");
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function drawBanner(s) {
+  const banner = $("banner");
+  banner.hidden = !s.finished;
+  if (!s.finished) return;
+  banner.className = "banner " + s.finished;
+  banner.querySelector(".status").textContent = s.finished;
+  let why = STATUS_TEXT[s.finished] || "";
+  if (s.finalPr) why += s.finalPr.merged ? " The final PR is merged." : s.finalPr.pr_open ? " The final PR is open." : "";
+  banner.querySelector(".why").textContent = why;
+  setLink($("final-pr"), s.finalPr && s.finalPr.url);
+}
+
+function setLink(a, url) {
+  const ok = typeof url === "string" && /^https?:\/\//.test(url);   // never a javascript: link
+  a.hidden = !ok;
+  if (ok) a.href = url; else a.removeAttribute("href");
+}
+
+function drawMetrics(s) {
+  const m = metrics || {};
+  const tasks = m.tasks || {};
+  const tokens = m.tokens || {};
+  const tests = m.tests || {};
+  const crs = m.change_requests || [];
+  const humans = m.human_inputs || [];
+  const tiles = [
+    ["Tasks done", m.tasks ? `${tasks.done || 0} / ${tasks.total || 0}` : "–",
+      m.tasks ? `${tasks.failed || 0} failed · ${(tasks.skipped || 0) + (tasks.cancelled || 0)} skipped` : ""],
+    ["Tokens in / out", m.tokens ? `${short(tokens.prompt)} / ${short(tokens.completion)}` : "–",
+      m.tokens ? `${short(tokens.total)} total` : ""],
+    ["Est. cost", m.cost_usd === undefined ? "–" : "$" + Number(m.cost_usd).toFixed(m.cost_usd > 0 && m.cost_usd < 1 ? 4 : 2),
+      "from config prices"],
+    ["Commits", m.commits === undefined ? "–" : String(m.commits), m.prs_merged === undefined ? "" : `${m.prs_merged} PRs merged`],
+    ["Tests", tests.available ? `${tests.passed} ✓  ${tests.failed} ✗` : "–", tests.available ? "latest run" : "no test run yet"],
+    ["Human inputs", m.human_inputs ? String(humans.length) : "–", s.waiting ? "waiting for you now" : ""],
+    ["Change requests", m.change_requests ? String(crs.length) : "–",
+      m.change_requests ? `${crs.filter((c) => c.applied).length} applied` : ""],
+  ];
+  const bar = $("metrics");
+  if (bar.children.length !== tiles.length) {
+    bar.replaceChildren(...tiles.map(() => el("div", { className: "metric" },
+      el("div", { className: "label" }), el("div", { className: "value" }), el("div", { className: "sub" }))));
+  }
+  tiles.forEach(([label, value, sub], n) => {
+    const tile = bar.children[n];
+    tile.children[0].textContent = label;
+    tile.children[1].textContent = value;
+    tile.children[1].className = "value" + (label === "Tests" && tests.available ? (tests.failed ? " bad" : " good") : "");
+    tile.children[2].textContent = sub || " ";
+  });
+}
+
+function short(n) {
+  n = Number(n || 0);
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if (n >= 1e4) return Math.round(n / 1e3) + "k";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+  return String(n);
+}
+
+function drawBoard(s) {
+  const cards = boardTasks(s);
+  $("board-empty").hidden = cards.length > 0;
+  const counts = TASK_STATUSES.map((st) => [st, cards.filter((c) => c.status === st).length]).filter(([, n]) => n);
+  $("task-count").textContent = counts.map(([st, n]) => `${n} ${st}`).join(" · ");
+  const board = $("board");
+  const key = JSON.stringify([cards, selected]);
+  if (board.dataset.key === key) return;   // unchanged: keep focus and hover as they are
+  board.dataset.key = key;
+  board.replaceChildren(...cards.map((t) => {
+    const lines = [];
+    if (t.attempts) lines.push(el("span", { className: "line", textContent: `attempt ${t.attempts}` }));
+    if (t.gate) lines.push(el("span", { className: "line", textContent: gateSummary(t.gate) }));
+    const pr = prLine(t.pr);
+    if (pr) lines.push(pr);
+    const card = el("button", {
+      type: "button",
+      className: `card ${t.status}` + (selected && selected.kind === "task" && selected.id === t.id ? " selected" : ""),
+    },
+      el("span", { className: "top" }, el("span", { className: "id", textContent: t.id }),
+        el("span", { className: "status", textContent: t.status })),
+      el("span", { className: "title", textContent: t.title || "" }),
+      ...lines);
+    card.addEventListener("click", () => select({ kind: "task", id: t.id }));
+    return card;
+  }));
+}
+
+function gateSummary(g) {
+  const tests = g.available ? ` · tests ${g.passed} passed, ${g.failed} failed` : "";
+  if (g.ok) return "✓ gates passed" + tests;
+  const notes = String(g.notes || "gates failed");
+  return "✗ " + (notes.length > 120 ? notes.slice(0, 117) + "…" : notes) + tests;
+}
+
+function prLine(pr) {
+  if (!pr) return null;
+  if (typeof pr.url === "string" && /^https?:\/\//.test(pr.url)) {
+    const a = el("a", { href: pr.url, target: "_blank", rel: "noopener noreferrer",
+      textContent: (pr.merged ? "merged PR ↗" : "PR ↗") });
+    a.addEventListener("click", (event) => event.stopPropagation());
+    return el("span", { className: "line" }, a);
+  }
+  return el("span", { className: "line", textContent: pr.merged ? "merged locally" : "not merged" });
+}
+
+function drawChangeRequests(s, replay, running) {
+  const crs = [...s.crs.values()];
+  $("cr-count").textContent = crs.length ? `${crs.filter((c) => c.applied).length}/${crs.length} applied` : "";
+  const open = running && !replay && !!server.running;
+  $("cr-form").hidden = replay;
+  $("cr-send").disabled = !open;
+  $("cr-text").disabled = !open;
+  const note = $("cr-note");
+  note.className = "note" + (crNote.error ? " error" : "");
+  note.textContent = crNote.text || (open ? "" : s.finished ? "The run is over." : "Available once the run is going.");
+  const list = $("cr-list");
+  const key = JSON.stringify(crs);
+  if (list.dataset.key === key) return;
+  list.dataset.key = key;
+  list.replaceChildren(...crs.map((c) => el("li", { className: c.applied ? "applied" : "received" },
+    el("div", { className: "meta", textContent: `${c.id} · ${clockTime(c.t)} · ${c.applied ? "applied" : "waiting for the next task"}` }),
+    el("div", { textContent: clip(c.text, 300) }),
+    ...(c.summary ? [el("div", { className: "meta", textContent: "→ " + clip(c.summary, 300) })] : []))));
+}
+
+function clip(text, n) {
+  text = String(text || "");
+  return text.length > n ? text.slice(0, n - 1) + "…" : text;
+}
+
+function drawHumans(s) {
+  $("human-count").textContent = s.humans.length ? String(s.humans.length) : "";
+  $("human-empty").hidden = s.humans.length > 0;
+  const list = $("human-list");
+  if (list.children.length === s.humans.length) return;
+  list.replaceChildren(...s.humans.map((h) => el("li", {},
+    el("div", { className: "meta", textContent: clockTime(h.t) + " · question" }),
+    el("div", { textContent: clip(h.question, 400) }),
+    el("div", { className: "meta", textContent: "answer: " + clip(h.answer, 400) }))));
+}
+
+function drawFeed(s) {
+  if (s.feed.length === feedShown) return;
+  const feed = $("feed");
+  const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 40;
+  feed.replaceChildren(...s.feed.map((item) =>
+    el("li", { className: item.kind }, el("time", { textContent: clockTime(item.t) }), el("span", { textContent: item.text }))));
+  $("feed-empty").hidden = s.feed.length > 0;
+  if (atBottom || feedShown < 0) feed.scrollTop = feed.scrollHeight;   // newest at the bottom
+  feedShown = s.feed.length;
+}
+
+function clockTime(t) {
+  return new Date(t * 1000).toLocaleTimeString("en-GB", { hour12: false });  // HH:MM:SS
+}
+
+/* ------------------------------------------------------------ the blocker question */
+
+function drawQuestion(s, replay) {
+  const box = $("question");
+  const waiting = s.waiting;
+  if (!waiting) { box.hidden = true; shownQuestion = null; return; }
+  if (shownQuestion === waiting.i) return;   // keep what the person is typing
+  shownQuestion = waiting.i;
+  box.hidden = false;
+  const answer = el("textarea", { placeholder: "Type your answer…" });
+  const status = el("span", { className: "note" });
+  const send = el("button", { className: "btn you", type: "button", textContent: "Send answer" });
+  send.onclick = () => {
+    const text = answer.value.trim();
+    if (!text) return;
+    send.disabled = answer.disabled = true;
+    status.textContent = "Sent. Waiting for the factory to continue…";
+    postJSON("/api/checkpoint", { decision: "answered", feedback: text }).catch((error) => {
+      status.textContent = "Could not send: " + error.message;
+      send.disabled = answer.disabled = false;
+    });
+  };
+  const parts = [
+    el("h2", { textContent: "✋ The factory needs an answer" }),
+    el("p", { textContent: "The spec is blocked on one question:" }),
+    el("p", { className: "q", textContent: waiting.question || "" }),
+  ];
+  if (replay) parts.push(el("p", { className: "note", textContent: "Replay: the recorded answer follows." }));
+  else parts.push(answer, el("div", { className: "actions" }, send, status));
+  box.replaceChildren(...parts);
+  if (!replay) answer.focus();
+}
+
+/* ------------------------------------------------------------ details: a stage's file, or a task's files */
+
+function select(what) {
+  const same = selected && selected.kind === what.kind && selected.id === what.id;
+  selected = same ? null : what;
+  detailsTab = 0;
+  render();
+  if (selected) $("details").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+// The files that may exist for a task: Aider's instructions and log per attempt, the reviews.
+function taskFiles(t) {
+  const files = [];
+  for (let n = 1; n <= Math.max(t.attempts, 1); n++) {
+    files.push([`instructions ${n}`, `aider/${t.id}-${n}-message.md`], [`aider log ${n}`, `aider/${t.id}-${n}.log`]);
+  }
+  for (let r = 1; r <= 3; r++) files.push([`review ${r}`, `reviews/${t.id}-${r}.md`]);
+  return files;
+}
+
+function drawDetails(s) {
+  const panel = $("details");
+  panel.hidden = !selected;
+  if (!selected) { detailsKey = null; return; }
+  let title, goal = "", candidates;
+  if (selected.kind === "task") {
+    const t = boardTasks(s).find((c) => c.id === selected.id);
+    if (!t) { selected = null; panel.hidden = true; return; }
+    title = `Task ${t.id}: ${t.title || ""}`;
+    goal = t.goal || "";
+    candidates = taskFiles(t);
+  } else if (selected.kind === "stage") {
+    const st = STAGES.find((x) => x.id === selected.id);
+    if (!st) { selected = null; panel.hidden = true; return; }   // e.g. a mistyped #stage= link
+    title = `Stage: ${st.name}`;
+    candidates = [[st.file, st.file]];
+    if (st.id === "spec") candidates.push(["codebase notes", "01-codebase.md"]);
+  } else {
+    title = selected.id;
+    candidates = [[selected.id, selected.id]];
+  }
+  const key = JSON.stringify([selected, goal, candidates, detailsTab, s.finished, s.stage,
+    s.tasks.get(selected.id) && s.tasks.get(selected.id).status]);
+  if (key === detailsKey) return;
+  detailsKey = key;
+  $("details-title").textContent = title;
+  $("details-goal").hidden = !goal;
+  $("details-goal").textContent = goal;
+  loadFiles(candidates).then((found) => {
+    if (detailsKey !== key) return;
+    const tabs = $("details-tabs");
+    if (!found.length) {
+      tabs.replaceChildren();
+      $("details-body").replaceChildren(el("p", { className: "empty", textContent: "Nothing written yet." }));
+      return;
+    }
+    if (detailsTab >= found.length) detailsTab = 0;
+    tabs.replaceChildren(...found.map(([label], n) => {
+      const b = el("button", { type: "button", className: "tab" + (n === detailsTab ? " on" : ""), textContent: label });
+      b.addEventListener("click", () => { detailsTab = n; detailsKey = null; render(); });
+      return b;
+    }));
+    const [, path, content] = found[detailsTab];
+    $("details-body").replaceChildren(el("p", { className: "note mono", textContent: ".factory/" + path }),
+      el("pre", { textContent: content }));
+  });
+}
+
+async function loadFiles(candidates) {
+  const results = await Promise.all(candidates.map(async ([label, path]) => {
+    try { return [label, path, (await getJSON("/api/file?path=" + encodeURIComponent(path))).content]; }
+    catch { return null; }
+  }));
+  return results.filter(Boolean);
+}
+
+/* tasks.json: reloaded when the plan, a change request or a task changes it */
+function refreshTaskList(s) {
+  const key = events.filter((e) => ["station_finished", "change_request_applied", "task_started",
+    "task_finished", "run_finished"].includes(e.type)).length + ":" + (runNumber || 0);
+  if (key === taskListKey || !s.reached.has("plan")) return;
+  taskListKey = key;
+  getJSON("/api/file?path=tasks.json").then((f) => {
+    const parsed = JSON.parse(f.content);
+    if (Array.isArray(parsed)) { taskList = parsed; render(); }
+  }).catch(() => { taskListKey = null; });
+}
+
+/* ------------------------------------------------------------ talking to the server */
+
+async function getJSON(url) {
+  const response = await fetch(url, { cache: "no-store" });
+  if (!response.ok) throw new Error(response.status);
+  return response.json();
+}
+
+async function postJSON(url, body) {
+  const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "error " + response.status);
+  return data;
+}
+
+let polling = false;
+async function poll() {
+  if (polling) return;
+  polling = true;
+  try {
+    const since = events.length;
+    const [state, data] = await Promise.all([getJSON("/api/state"), getJSON(`/api/events?since=${since}`)]);
+    server = state;
+    if (data.run !== runNumber) {             // a new run replaced the old one: start over
+      runNumber = data.run;
+      events = []; taskList = []; taskListKey = null; detailsKey = null; shownQuestion = null; feedShown = -1;
+      if (since > 0) { polling = false; return await poll(); }
+    }
+    for (const e of data.events) if (e.i === events.length) events.push(e);
+    $("offline").hidden = true;
+    render();
+  } catch {
+    $("offline").hidden = false;
+  } finally {
+    polling = false;
+  }
+}
+
+async function pollMetrics() {
+  try { metrics = await getJSON("/api/metrics"); render(); } catch { /* the event poll shows "lost contact" */ }
+}
+
+$("cr-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const text = $("cr-text").value.trim();
+  if (!text) return;
+  $("cr-send").disabled = true;
+  try {
+    const { id } = await postJSON("/api/change-request", { text });
+    $("cr-text").value = "";
+    crNote = { text: `${id} sent: it is applied before the next task.`, error: false };
+  } catch (error) {
+    crNote = { text: "Not sent: " + error.message, error: true };
+  }
+  setTimeout(() => { crNote = { text: "", error: false }; render(); }, 8000);
+  poll();
+});
+
+$("details-close").addEventListener("click", () => { selected = null; render(); });
+$("open-report").addEventListener("click", () => select({ kind: "file", id: "REPORT.md" }));
+
+// A link such as #task=T01, #stage=spec or #file=REPORT.md opens that item in the details panel.
+const linked = location.hash.match(/^#(task|stage|file)=(.+)$/);
+if (linked) selected = { kind: linked[1], id: decodeURIComponent(linked[2]) };
+
+buildStages();
+poll().then(pollMetrics);
+setInterval(poll, 1000);
+setInterval(pollMetrics, 3000);
+</script>
+</body>
+</html>
