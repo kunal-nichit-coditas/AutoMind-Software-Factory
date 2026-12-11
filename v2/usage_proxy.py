@@ -16,6 +16,7 @@ import re
 import threading
 import time
 import urllib.error
+from collections import deque
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
@@ -24,7 +25,7 @@ import config
 from events import EventLog
 from v2.reasoning import has_reasoning, strip_reasoning
 from v2.reporter import redact
-from v2.settings import ModelRole
+from v2.settings import DEFAULT_TIMEOUT_S, ModelRole
 
 USER_AGENT = "AutoMind-Factory/2"  # urllib's default is rejected by some providers
 RETRY_STATUSES = (408, 500, 502, 503, 504)
@@ -32,8 +33,16 @@ HARD_WORDS = ("per day", "per-day", "perday", "credits", "insufficient")  # will
 LONG_RESET_S = 300  # a rate limit that resets later than this counts as exhausted
 MAX_RETRY_AFTER_S = 30  # longer waits are not worth it: switch instead
 RETRY_BUDGET_S = 45  # most time one provider may spend on one request (calls + waits) before we switch
-COOLDOWN_S = 600  # a provider that kept failing (5xx, timeouts) is tried again after this
+COOLDOWN_S = 600  # quota-type exhaustion (credits, a daily limit) keeps a provider out at least this long
+# (a provider that kept failing with 5xx/timeouts comes back after its own `cooldown_s`, default 300 s)
 MIN_DOWN_S = 60  # a switched-away provider stays out at least this long, even with a shorter reset
+# Adaptive timeout: a hung request should not cost the full configured timeout once we know how fast a
+# provider usually answers. Rehearsal (Gemma): p50 49 s, p95 93 s, max 151 s; hung requests never answered.
+LATENCY_SAMPLES = 30  # successful completions remembered per provider
+MIN_SAMPLES = 5  # before this many, the configured timeout_s is used
+TIMEOUT_FACTOR = 2  # effective timeout = clamp(2 × p95, MIN_TIMEOUT_S, timeout_s)
+MIN_TIMEOUT_S = 60
+ANNOUNCE_CHANGE = 0.2  # a change of the effective timeout by more than 20 % is logged as a decision
 
 
 def classify(status: int, headers, body_text: str) -> str:
@@ -154,6 +163,8 @@ class UsageProxy:
         self._down: dict[str, tuple[float, str]] = {}  # provider name -> (unavailable until, reason)
         self._active = {role: chain[0].name for role, chain in self.chains.items()}
         self._all_down_said: set[str] = set()
+        self._latencies: dict[str, deque] = {}  # provider name -> recent successful completion seconds
+        self._announced: dict[str, float] = {}  # provider name -> the effective timeout last logged
         self._server: ThreadingHTTPServer | None = None
 
     def start(self) -> None:
@@ -185,11 +196,43 @@ class UsageProxy:
             self._server = None
 
     def client_timeout(self, role: str) -> float:
-        """How long a client should wait for one request: every provider in the chain may be tried."""
+        """How long a client should wait for one request: every provider in the chain may be tried.
+
+        Never shorter than the sum of the providers' effective (adaptive) timeouts, so a client
+        (Aider) never gives up before the proxy does.
+        """
         chain = self.chains.get(role) or []
-        if len(chain) <= 1:
-            return chain[0].timeout_s if chain else 600
-        return sum(p.timeout_s for p in chain) + RETRY_BUDGET_S * len(chain)
+        if not chain:
+            return DEFAULT_TIMEOUT_S
+        longest = [max(p.timeout_s, self.effective_timeout(p)) for p in chain]
+        if len(chain) == 1:
+            return longest[0]
+        return sum(longest) + RETRY_BUDGET_S * len(chain)
+
+    def effective_timeout(self, provider: ModelRole) -> float:
+        """The upstream timeout for one request: timeout_s until MIN_SAMPLES successes are known,
+        then 2 × p95 of the recent successful latencies, kept between MIN_TIMEOUT_S and timeout_s."""
+        with self._lock:
+            samples = sorted(self._latencies.get(provider.name, ()))
+        if len(samples) < MIN_SAMPLES:
+            return provider.timeout_s
+        p95 = _p95(samples)
+        return min(provider.timeout_s, max(MIN_TIMEOUT_S, TIMEOUT_FACTOR * p95))
+
+    def _learn_latency(self, provider: ModelRole, seconds: float) -> None:
+        """Remember one successful completion's latency; log when the effective timeout moves by > 20 %."""
+        with self._lock:
+            self._latencies.setdefault(provider.name, deque(maxlen=LATENCY_SAMPLES)).append(seconds)
+            samples = sorted(self._latencies[provider.name])
+        new = self.effective_timeout(provider)
+        with self._lock:
+            old = self._announced.get(provider.name, float(provider.timeout_s))
+            changed = abs(new - old) > ANNOUNCE_CHANGE * old
+            if changed:
+                self._announced[provider.name] = new
+        if changed:
+            self.log.emit("decision", text=f"timeout ({provider.name}) now {new:.0f} s "
+                                           f"(p95 {_p95(samples):.0f} s × {TIMEOUT_FACTOR})")
 
     # -- request handling ---------------------------------------------------
 
@@ -283,8 +326,11 @@ class UsageProxy:
 
         started = time.monotonic()
         for attempt in range(len(self.retry_delays) + 1):
+            call_started = time.monotonic()
             status, data, content_type, headers, error = self._call(provider, key, request)
             seconds = round(time.monotonic() - started, 2)
+            if status == 200 and request["counts_usage"]:
+                self._learn_latency(provider, time.monotonic() - call_started)
             if status is None:  # never got an answer: connection refused, timed out, ...
                 self._record_failure(request, role, provider, 502, seconds)
                 status, content_type = 502, "application/json"
@@ -315,7 +361,7 @@ class UsageProxy:
             too_long = reset is not None and reset > MAX_RETRY_AFTER_S
             if delay is None or too_long or timed_out or time.monotonic() - started + delay > RETRY_BUDGET_S:
                 why = "timed out" if timed_out else f"HTTP {status}"
-                self._mark_down(provider, max(reset, MIN_DOWN_S) if too_long else COOLDOWN_S,
+                self._mark_down(provider, max(reset, MIN_DOWN_S) if too_long else provider.cooldown_s,
                                 f"{why} after {attempt + 1} tries: {_short(data)}")
                 return status, data, content_type, "switch"
             time.sleep(delay)
@@ -334,7 +380,7 @@ class UsageProxy:
         upstream = urllib.request.Request(url, data=body or None, headers=headers, method=request["method"])
         try:
             try:
-                with urllib.request.urlopen(upstream, timeout=provider.timeout_s) as response:
+                with urllib.request.urlopen(upstream, timeout=self.effective_timeout(provider)) as response:
                     return response.status, response.read(), response.headers.get("Content-Type"), response.headers, None
             except urllib.error.HTTPError as error:
                 return error.code, error.read(), error.headers.get("Content-Type"), error.headers, None
@@ -386,6 +432,11 @@ class UsageProxy:
     @classmethod
     def _reply(cls, handler: BaseHTTPRequestHandler, status: int, payload: dict) -> None:
         cls._send(handler, status, json.dumps(payload).encode(), "application/json")
+
+
+def _p95(sorted_samples: list[float]) -> float:
+    """The 95th percentile (nearest rank) of an already sorted, non-empty list."""
+    return sorted_samples[max(math.ceil(0.95 * len(sorted_samples)) - 1, 0)]
 
 
 def _as_chain(role: str, value) -> list[ModelRole]:

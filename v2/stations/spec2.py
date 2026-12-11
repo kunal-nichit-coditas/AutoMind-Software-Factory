@@ -1,5 +1,6 @@
 """Spec station (v2): problem statement + codebase notes -> `.factory/02-spec.md`."""
 from v2.runctx2 import RunV2
+from v2.stations.accept import ac_ids, label_acceptance_criteria
 from v2.standards import guidance_for
 from v2.stations.scout import CodebaseInfo
 
@@ -9,7 +10,7 @@ SYSTEM = """You are a product analyst working on an EXISTING codebase. Turn the 
 
 Write the spec in Markdown with exactly these sections:
 - Goal: one or two sentences on what must change or be added.
-- Acceptance criteria: a numbered list AC1, AC2, AC3, ... Each one must be testable with the project's existing test runner: a concrete input and the exact result expected.
+- Acceptance criteria: a numbered list in which you label every criterion AC1, AC2, AC3, ... (write "1. AC1: ...", "2. AC2: ..."). Each one must be testable with the project's existing test runner: a concrete input and the exact result expected.
 - Assumptions: every decision you made yourself where the problem statement was silent.
 - Out of scope: what this change deliberately does not do.
 
@@ -39,6 +40,10 @@ def make_spec(run: RunV2, problem: str, info: CodebaseInfo, feedback: str | None
         prompt += (f"\nPrevious spec:\n{previous}\n\nFeedback from the human:\n{feedback}\n"
                    "\nRevise the spec to address the feedback. Reply with the full updated spec.")
     spec = run.call("planner", "spec", SYSTEM, prompt)
+    labelled = label_acceptance_criteria(spec)  # weaker models write a plain numbered list
+    if labelled != spec:
+        run.log.emit("decision", text=f"spec criteria had no AC ids → labelled {', '.join(ac_ids(labelled))}")
+        spec = labelled
     run.save("02-spec.md", spec)
     run.log.emit("station_finished", station="spec", status="passed")
     return spec

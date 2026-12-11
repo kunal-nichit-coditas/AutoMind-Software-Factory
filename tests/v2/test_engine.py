@@ -18,8 +18,14 @@ REAL_KEY = "sk-real-secret-123"
 
 
 class StubProxy:
+    def __init__(self, timeout=600.0):
+        self.timeout = timeout
+
     def url_for(self, role):
         return f"http://127.0.0.1:9999/{role}/v1"
+
+    def client_timeout(self, role):
+        return self.timeout
 
 
 def make_settings(edit_format="diff"):
@@ -109,7 +115,7 @@ def test_edit_runs_subprocess_and_saves_files(tmp_path, monkeypatch):
     eng.edit(run, task, "instructions two")
     assert r1.ok and r1.changed_files == ["created.py"] and r1.log == "aider output"
     args, cwd, timeout, _ = seen[0]
-    assert args[0] == "/bin/aider" and cwd == repo and timeout == 600
+    assert args[0] == "/bin/aider" and cwd == repo and timeout == 600 + 120  # one request + 2 min
     message = repo / ".factory/aider/T1-1-message.md"
     assert message.read_text(encoding="utf-8") == "instructions one"
     assert args[args.index("--message-file") + 1] == str(message)

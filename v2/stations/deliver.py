@@ -18,6 +18,8 @@ from v2.stations.accept import AcceptResult, ac_lines
 from v2.tasks import Task
 
 EVENT_LOG = ".factory/events.jsonl"  # the live log: never tracked
+REPORTS_LOG = ".factory/reports.jsonl"  # appended by the reporter thread at any time: never tracked either
+LIVE_FILES = [EVENT_LOG, REPORTS_LOG]
 PR_BODY_CHARS = 60_000  # GitHub refuses bodies over 65 536 characters
 DELIVERS_CODE = ("DONE", "PARTIAL")  # only these statuses bring the work into the default branch
 
@@ -36,6 +38,8 @@ def _tokens_by_role(run: RunV2) -> dict[str, list]:
             role = str(event.get("role") or "?")
             row = totals.setdefault(role, [0, 0, 0, 0.0])
             tokens_in, tokens_out = event.get("prompt_tokens") or 0, event.get("completion_tokens") or 0
+            if event.get("usage_estimated"):  # same rule as v2.metrics: the endpoint under-reported
+                tokens_out = event.get("completion_tokens_est") or tokens_out
             row[0] += 1 if event.get("status") == 200 else 0
             row[1] += tokens_in
             row[2] += tokens_out
@@ -74,6 +78,8 @@ def build_report(run: RunV2, status: str, problem: str, spec: str, tasks: list[T
         lines += ["| AC | Met | Criterion |", "| --- | --- | --- |"]
         lines += [f"| {ac} | {'yes' if met else 'NO'} | {_cell(texts.get(ac, ''))} |"
                   for ac, met in acceptance.acs.items()]
+        if not acceptance.acs:
+            lines += ["| - | NO | acceptance criteria could not be verified (no criteria were evaluated) |"]
         lines += ["", f"Reviewer notes: {acceptance.notes or '(none)'}", ""]
         lines += ["## Tests", "", f"- Tests: {acceptance.test_summary} (ok: {acceptance.tests_ok})",
                   f"- Lint not worse than baseline: {acceptance.lint_ok}", ""]
@@ -131,9 +137,11 @@ def deliver(run: RunV2, status: str, problem: str, spec: str, tasks: list[Task],
     run.save("REPORT.md", build_report(run, status, problem, spec, tasks, acceptance, commits))
     run.log.emit("run_finished", status=status)
 
-    # The live log is never tracked (a rerun appends to it); the run's record is a copy of it.
-    snapshot = f"runs/{run.run_id}/events.jsonl"
-    run.save(snapshot, (run.factory_dir / "events.jsonl").read_text(encoding="utf-8"))
+    # The live logs are never tracked (they keep growing); the run's record is a copy of them.
+    for name in ("events.jsonl", "reports.jsonl"):
+        live = run.factory_dir / name
+        if live.is_file():
+            run.save(f"runs/{run.run_id}/{name}", live.read_text(encoding="utf-8", errors="replace"))
     commit_paths(run.repo, [".factory"], "chore(factory): run report")
     outcome = _final_pr(run, status, default, github)
     git(["checkout", default], run.repo, check=False)

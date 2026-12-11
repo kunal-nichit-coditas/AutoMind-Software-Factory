@@ -1,7 +1,6 @@
 """The code engine: the step that edits files. Aider is the default; the interface keeps it swappable."""
 from __future__ import annotations
 
-import os
 import re
 import shutil
 from dataclasses import dataclass
@@ -9,7 +8,7 @@ from pathlib import Path
 from typing import Protocol
 
 from files import safe_path
-from v2.commands import CmdResult, run_args
+from v2.commands import run_args, safe_environ
 from v2.repo import git
 from v2.runctx2 import RunV2
 from v2.settings import Settings
@@ -18,7 +17,7 @@ from v2.usage_proxy import UsageProxy
 
 NOT_INSTALLED = "aider not installed: run uv tool install --python 3.12 aider-chat"
 REPO_MAP_TIMEOUT_S = 120
-SECRET_WORDS = ("KEY", "TOKEN", "SECRET")
+AIDER_RUN_MARGIN_S = 120  # an Aider run may take one full request plus this
 CODEBASE_NOTES = ".factory/01-codebase.md"
 
 
@@ -101,7 +100,8 @@ class AiderEngine:
         """The full argv; starts with a bare `aider` that `edit` replaces by the resolved path."""
         coder = self.settings.role("coder")
         cmd = ["aider", *self._base_flags(Path(message_file).parent), "--edit-format", coder.edit_format,
-               "--no-stream", "--timeout", str(coder.timeout_s), "--no-auto-commits", "--message-file", str(message_file)]
+               "--no-stream", "--timeout", str(self.request_timeout_s()), "--no-auto-commits",
+               "--message-file", str(message_file)]
         for path in task.files_to_edit:
             cmd += ["--file", path]
         for path in task.files_to_read:
@@ -110,9 +110,17 @@ class AiderEngine:
             cmd += ["--read", CODEBASE_NOTES]
         return cmd
 
+    def request_timeout_s(self) -> int:
+        """Aider's per-request timeout: long enough for the proxy to try every provider in the coder's chain."""
+        return int(self.proxy.client_timeout("coder"))
+
+    def run_timeout_s(self) -> int:
+        """The whole Aider run: `aider_s`, but never shorter than one request plus two minutes."""
+        return max(self.settings.timeouts.aider_s, self.request_timeout_s() + AIDER_RUN_MARGIN_S)
+
     def aider_env(self) -> dict[str, str]:
         """Our environment minus anything secret-looking, plus the proxy endpoint and a dummy key."""
-        env = {k: v for k, v in os.environ.items() if not any(w in k.upper() for w in SECRET_WORDS)}
+        env = safe_environ()
         env["OPENAI_API_BASE"] = self.proxy.url_for("coder")
         env["OPENAI_API_KEY"] = "via-proxy"
         env["AIDER_ANALYTICS"] = "false"
@@ -143,7 +151,7 @@ class AiderEngine:
         message_file = run.factory_dir / message_rel
         cmd = self.aider_command(task, message_file, run.repo)
         cmd[0] = exe
-        result = run_args(cmd, run.repo, self.settings.timeouts.aider_s, self.aider_env())
+        result = run_args(cmd, run.repo, self.run_timeout_s(), self.aider_env())
         log = result.output + ("\n[timed out]" if result.timed_out else "")
         run.save(f"aider/{task.id}-{attempt}.log", log)
         if not result.ok:  # drop placeholders Aider never filled

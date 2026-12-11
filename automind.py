@@ -135,6 +135,10 @@ def make_reporter(settings: Settings) -> Reporter | None:
     return Reporter(settings) if settings.report.url else None
 
 
+# The smoke test needs no network: no virtualenv, the factory's own python (a blank value would not override).
+FAKE_COMMANDS = {"install": "python --version", "test": "python -m pytest -q", "lint": ""}
+
+
 def run_fake(args: argparse.Namespace) -> int:
     """A scripted rehearsal: a fresh practice repo, a fake model and a fake coder. No keys, no network.
 
@@ -145,6 +149,7 @@ def run_fake(args: argparse.Namespace) -> int:
     asks = {role: _slowed(ask) for role, ask in fake_asks().items()}
     settings = load_settings(Path(args.config)) if args.config and Path(args.config).exists() else Settings()
     settings.git.merge_final = True
+    settings.commands = {**FAKE_COMMANDS, **{k: v for k, v in settings.commands.items() if v}}  # never a venv
     problem = read_problem(args.problem) if args.problem else FAKE_PROBLEM
 
     def execute(human, on_run_created) -> str:
@@ -163,12 +168,18 @@ def launch(args: argparse.Namespace, repo: Path, problem: str, settings: Setting
     if args.ui:
         return run_with_dashboard(args, repo, problem, settings, execute)
     try:
-        status = execute(None if args.auto else terminal_human, None)
+        status = execute(None if args.auto else headless_human(terminal_human), None)
     except KeyboardInterrupt:  # the run already wrote its CRASHED report
         print(INTERRUPTED)
         return EXIT_INTERRUPTED
     print_outcome(repo, status)
     return 0 if status == "DONE" else 1
+
+
+def headless_human(terminal_human):
+    """Ask on the terminal only when someone can type there (stdin is a TTY); otherwise nobody: assume."""
+    stdin = sys.stdin
+    return terminal_human if stdin is not None and stdin.isatty() else None
 
 
 def print_outcome(repo: Path, status: str) -> None:
@@ -285,13 +296,17 @@ def run_with_dashboard(args: argparse.Namespace, repo: Path, problem: str, setti
     return 0 if status == "DONE" else 1
 
 
-def ask_on_page(dash, question: str) -> str:
-    """A blocker question for the person at the dashboard; waits for the answer typed on the page.
+def ask_on_page(dash, question: str) -> str | None:
+    """A blocker question for the person at the dashboard; waits up to 10 min for the answer typed on the page.
 
-    (The run then records the answer as a `human_input` event.)
+    (The run then records the answer as a `human_input` event.) No answer in time: None, so the run assumes.
     """
     dash.log.emit("checkpoint_waiting", kind="question", question=question, file="02-spec.md")
-    return dash.ask_human(question)
+    answer = dash.ask_human(question)
+    if answer is None:
+        dash.log.emit("checkpoint_answered", kind="question", answered=False)  # the page hides the answer box
+        dash.log.emit("decision", text="no answer within 10 min → assuming")
+    return answer
 
 
 def dashboard_metrics(dash, settings: Settings) -> dict:

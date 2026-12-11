@@ -84,11 +84,13 @@ class RunV2:
         return rel
 
     def ask_human(self, question: str) -> str | None:
-        """Ask the person; None (with a logged decision) when nobody is there."""
+        """Ask the person; None when nobody is there (logged) or nobody answered in time."""
         if self.human is None:
             self.log.emit("decision", text=f"no human available → assuming (question: {question})")
             return None
         answer = self.human(question)
+        if answer is None:  # asked, but nobody answered in time: the caller assumes
+            return None
         self.log.emit("human_input", question=question, answer=answer)
         return answer
 

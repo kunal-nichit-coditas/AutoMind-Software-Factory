@@ -3,6 +3,9 @@
 The reviewer sees the spec's acceptance criteria and the diff of the integration branch against the
 default branch, and answers with a JSON object `{"AC1": true, "AC2": false, ...}`. Anything it does
 not clearly mark as met counts as not met.
+
+Criteria need ids (AC1, AC2, ...). A model that wrote a plain numbered list gets them added here
+(`label_acceptance_criteria`); a spec with no list at all falls back to the ids in the reviewer's reply.
 """
 from __future__ import annotations
 
@@ -19,6 +22,10 @@ from v2.stations.scout import CodebaseInfo
 DIFF_CHARS = 40_000
 NOTES_CHARS = 2000
 TRUE_WORDS = {"true", "yes", "met", "pass", "passed", "ok"}
+AC_ID = re.compile(r"\bAC\d+\b")
+# "Acceptance criteria" as a Markdown heading, a bold line or a plain line, with or without a colon
+AC_HEADING = re.compile(r"^\s*(?:#{1,6}\s*)?(?:\*\*|__)?\s*acceptance criteria\s*:?\s*(?:\*\*|__)?\s*:?\s*$", re.I)
+LIST_ITEM = re.compile(r"^(\s*)(\d+[.)]|[-*+])\s+(.*)$")
 
 SYSTEM = """You are the acceptance reviewer of a software factory. You get a spec with acceptance criteria
 (AC1, AC2, ...), the results of the full test and lint run, and the whole diff of the finished work
@@ -38,35 +45,69 @@ class AcceptResult:
     failed: int = 0
     test_summary: str = ""
     failing: list[str] = field(default_factory=list)
+    unavailable: bool = False  # the reviewer could not be asked: every AC counts as not met, no follow-ups
 
     def failed_acs(self) -> list[str]:
         return [ac for ac, met in self.acs.items() if not met]
 
 
+def label_acceptance_criteria(spec: str) -> str:
+    """Give unlabelled criteria ids: the list items under an "Acceptance criteria" heading become
+    `AC1: ...`, `AC2: ...`. A spec that already has AC ids (or has no such heading) is returned unchanged."""
+    if AC_ID.search(spec):
+        return spec
+    lines = spec.split("\n")
+    start = next((i for i, line in enumerate(lines) if AC_HEADING.match(line)), None)
+    if start is None:
+        return spec
+    number, indent = 0, None
+    for i in range(start + 1, len(lines)):
+        line = lines[i]
+        item = LIST_ITEM.match(line)
+        if item and (indent is None or len(item.group(1)) == indent):
+            number += 1
+            indent = len(item.group(1))
+            lines[i] = f"{item.group(1)}{item.group(2)} AC{number}: {item.group(3)}"
+        elif line.strip() and not line[:1].isspace() and (number or line.lstrip().startswith("#")):
+            break  # the next section (a heading or an unindented line after the list)
+    return "\n".join(lines)
+
+
 def ac_ids(spec: str) -> list[str]:
     """The acceptance criteria ids in the spec, in order of first mention."""
-    return list(dict.fromkeys(re.findall(r"\bAC\d+\b", spec)))
+    return list(dict.fromkeys(AC_ID.findall(spec)))
 
 
 def ac_lines(spec: str) -> dict[str, str]:
-    """`ACn` -> the spec line that defines it (its first mention)."""
+    """`ACn` -> the spec line that defines it (its first mention); unlabelled lists are labelled first."""
     lines = {}
-    for line in spec.splitlines():
-        for ac in re.findall(r"\bAC\d+\b", line):
+    for line in label_acceptance_criteria(spec).splitlines():
+        for ac in AC_ID.findall(line):
             lines.setdefault(ac, line.strip(" -*\t"))
     return lines
 
 
-def parse_ac_verdicts(reply: str, ids: list[str]) -> tuple[dict[str, bool], str]:
-    """Read `{"AC1": true, ...}` from the reply; a missing, unreadable or vague answer counts as not met."""
-    data: dict = {}
+def _reply_data(reply: str) -> dict:
+    """The JSON object in the reply ({} when there is none)."""
     start, end = reply.find("{"), reply.rfind("}")
     if start != -1 and end > start:
         try:
             parsed = json.loads(reply[start:end + 1])
-            data = parsed if isinstance(parsed, dict) else {}
+            return parsed if isinstance(parsed, dict) else {}
         except ValueError:
-            data = {}
+            return {}
+    return {}
+
+
+def reply_ids(reply: str) -> list[str]:
+    """The `ACn` keys of the reviewer's JSON reply, in numeric order."""
+    keys = [k for k in _reply_data(reply) if re.fullmatch(r"AC\d+", str(k))]
+    return sorted(keys, key=lambda k: int(k[2:]))
+
+
+def parse_ac_verdicts(reply: str, ids: list[str]) -> tuple[dict[str, bool], str]:
+    """Read `{"AC1": true, ...}` from the reply; a missing, unreadable or vague answer counts as not met."""
+    data = _reply_data(reply)
     verdicts = {}
     for ac in ids:
         value = data.get(ac)
@@ -98,14 +139,25 @@ def accept(run: RunV2, spec: str, info: CodebaseInfo, integration: str, default:
         result.lint_ok = lint.ok or not info.baseline_lint_ok
 
     # --- 3. The reviewer checks every acceptance criterion against the whole diff ----------------
+    spec = label_acceptance_criteria(spec)
     ids = ac_ids(spec)
     change = diff(run.repo, default, max_chars=DIFF_CHARS, skip=".factory")
     prompt = (f"## Spec\n{spec}\n\n## Tests\n{result.test_summary} (ok: {result.tests_ok})\n"
               f"## Lint\n{'ok' if result.lint_ok else 'worse than at baseline'}\n\n"
               f"## Criteria to judge\n{', '.join(ids) or '(none found)'}\n\n"
               f"## Diff ({integration} vs {default})\n```diff\n{change}\n```\n")
-    reply = run.call("reviewer", "accept", SYSTEM, prompt)
-    result.acs, result.notes = parse_ac_verdicts(reply, ids)
+    try:
+        reply = run.call("reviewer", "accept", SYSTEM, prompt)
+    except Exception as error:  # the reviewer is down: report it honestly, Deliver still runs
+        result.unavailable = True
+        result.acs = {ac: False for ac in ids}
+        result.notes = f"acceptance check unavailable: {type(error).__name__}"
+        run.log.emit("decision", text=f"{result.notes} → every criterion counts as not met")
+    else:
+        if not ids and reply_ids(reply):
+            ids = reply_ids(reply)
+            run.log.emit("decision", text=f"the spec has no AC ids → using the reviewer's ids: {', '.join(ids)}")
+        result.acs, result.notes = parse_ac_verdicts(reply, ids)
 
     table = "\n".join(f"| {ac} | {'yes' if met else 'NO'} |" for ac, met in result.acs.items())
     run.save("acceptance.md", f"# Acceptance\n\nTests: {result.test_summary} (ok: {result.tests_ok})\n"
@@ -115,5 +167,5 @@ def accept(run: RunV2, spec: str, info: CodebaseInfo, integration: str, default:
                                                              for ac, met in result.acs.items()) or "no ACs found")
                                   + f"; tests {'ok' if result.tests_ok else 'FAILING'}")
     run.log.emit("station_finished", station="accept",
-                 status="passed" if result.tests_ok and all(result.acs.values()) else "failed")
+                 status="passed" if result.tests_ok and result.acs and all(result.acs.values()) else "failed")
     return result

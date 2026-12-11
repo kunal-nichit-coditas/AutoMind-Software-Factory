@@ -5,6 +5,8 @@ import time
 
 import pytest
 
+from v2 import commands
+
 from v2.commands import (CmdResult, detect_commands, failing_test_ids,
                          parse_test_counts, run_cmd)
 
@@ -140,7 +142,7 @@ def test_detect_python(tmp_path):
     (tmp_path / "requirements.txt").write_text("pytest\n", encoding="utf-8")
     (tmp_path / "tests").mkdir()
     assert detect_commands(tmp_path) == {
-        "install": "python -m pip install -r requirements.txt",
+        "install": "python -m pip install -r requirements.txt pytest",
         "test": "python -m pytest -q", "lint": "python -m ruff check ."}
 
 
@@ -183,3 +185,41 @@ def test_run_cmd_timeout_kills_grandchild(tmp_path):
     start = time.time()
     res = run_cmd(f'"{sys.executable}" "{script}"', tmp_path, 2)
     assert res.timed_out and time.time() - start < 10
+
+
+def test_detect_python_uses_a_uv_venv_when_uv_is_installed(tmp_path, monkeypatch):
+    monkeypatch.setattr(commands, "find_uv", lambda: "C:/tools/uv.exe")
+    (tmp_path / "pyproject.toml").write_text("[tool.ruff]\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("requests\n", encoding="utf-8")
+    (tmp_path / "test_x.py").write_text("", encoding="utf-8")
+    found = detect_commands(tmp_path)
+    assert found["install"] == ("uv venv .venv --python 3.12 --allow-existing && "
+                                "uv pip install -p .venv -r requirements.txt pytest ruff")
+    assert found["test"] == f"{commands.VENV_PYTHON} -m pytest -q"
+    assert found["lint"] == f"{commands.VENV_PYTHON} -m ruff check ."
+    assert ".venv" in commands.VENV_PYTHON
+
+
+def test_detect_python_uv_without_requirements_installs_the_project(tmp_path, monkeypatch):
+    monkeypatch.setattr(commands, "find_uv", lambda: "/usr/bin/uv")
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    assert detect_commands(tmp_path)["install"].endswith("uv pip install -p .venv -e . pytest")
+
+
+def test_detect_python_without_uv_installs_pytest_into_the_same_python(tmp_path, monkeypatch):
+    monkeypatch.setattr(commands, "find_uv", lambda: None)
+    (tmp_path / "setup.py").write_text("", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    assert detect_commands(tmp_path) == {"install": "python -m pip install -e . pytest",
+                                         "test": "python -m pytest -q", "lint": ""}
+
+
+def test_run_cmd_hides_secret_looking_variables(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOMIND_TEST_API_KEY", "sk-should-not-leak")
+    monkeypatch.setenv("AUTOMIND_TEST_HARMLESS", "visible")
+    code = "import os; print(os.environ.get('AUTOMIND_TEST_API_KEY'), os.environ.get('AUTOMIND_TEST_HARMLESS'))"
+    res = run_cmd(f'"{sys.executable}" -c "{code}"', tmp_path, 30)
+    assert res.ok and "None visible" in res.output and "sk-should-not-leak" not in res.output
+    res = run_cmd(f'"{sys.executable}" -c "{code}"', tmp_path, 30, {"PYTHONDONTWRITEBYTECODE": "1"})
+    assert "None visible" in res.output

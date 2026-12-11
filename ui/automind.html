@@ -112,7 +112,7 @@
   @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(29, 78, 216, 0.45); } 100% { box-shadow: 0 0 0 12px rgba(29, 78, 216, 0); } }
 
   /* ---------- metrics bar */
-  .metrics { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 12px; margin-top: 18px; }
+  .metrics { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 12px; margin-top: 18px; }
   .metric { background: var(--panel); border: 2px solid var(--soft); border-radius: 12px; padding: 8px 14px; }
   .metric .label { font-size: 18px; color: var(--muted); }
   .metric .value { font-size: 30px; font-weight: 800; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -507,6 +507,7 @@ function drawMetrics(s) {
     ["Human inputs", m.human_inputs ? String(humans.length) : "–", s.waiting ? "waiting for you now" : ""],
     ["Change requests", m.change_requests ? String(crs.length) : "–",
       m.change_requests ? `${crs.filter((c) => c.applied).length} applied` : ""],
+    ["Providers", providerText(m.providers), m.provider_switches ? `${m.provider_switches.length} switches` : ""],
   ];
   const bar = $("metrics");
   if (bar.children.length !== tiles.length) {
@@ -517,9 +518,18 @@ function drawMetrics(s) {
     const tile = bar.children[n];
     tile.children[0].textContent = label;
     tile.children[1].textContent = value;
+    tile.title = `${label}: ${value}`;   // a long value (providers per role) is cut with … on screen
     tile.children[1].className = "value" + (label === "Tests" && tests.available ? (tests.failed ? " bad" : " good") : "");
     tile.children[2].textContent = sub || " ";
   });
+}
+
+function providerText(providers) {
+  // the provider answering each role; one name when every role uses the same one
+  const entries = Object.entries(providers || {});
+  if (!entries.length) return "–";
+  const names = [...new Set(entries.map(([, name]) => name))];
+  return names.length === 1 ? names[0] : entries.map(([role, name]) => `${role}: ${name}`).join(" · ");
 }
 
 function short(n) {

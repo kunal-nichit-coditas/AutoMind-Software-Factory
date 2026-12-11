@@ -63,6 +63,7 @@ class CodebaseInfo:
     baseline_lint_ok: bool = True  # lint was clean before we started, so it must stay clean
     notes: str = ""
     standards: list[str] = field(default_factory=list)  # ids of the project standards that apply
+    advisory: dict[str, list[str]] = field(default_factory=dict)  # standard id -> violation terms the problem asked for
 
     def conventions(self, limit: int = 3000) -> str:
         """The `## Conventions` section of the notes (01-codebase.md), else the notes' head; at most `limit` chars."""

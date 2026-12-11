@@ -266,10 +266,9 @@ def test_timeout_switches_without_retrying(pair):
     assert "timed out" in of(log, "provider_switched")[0]["reason"]
 
 
-def test_primary_comes_back_after_cooldown(pair, monkeypatch):
-    import v2.usage_proxy as module
-    monkeypatch.setattr(module, "COOLDOWN_S", 0.2)
+def test_primary_comes_back_after_cooldown(pair):
     primary, backup, log, proxy = pair
+    proxy.chains["coder"][0].cooldown_s = 0.2  # per provider (default 300 s) for 5xx/timeouts
     primary.script = [(503, {"error": "busy"}, {})] * 3
     post(proxy)
     time.sleep(0.3)
@@ -475,3 +474,83 @@ def test_error_text_in_events_is_redacted():
     from v2.usage_proxy import _short
     text = _short(b'{"error": {"message": "see https://user:pw@example.com/x?key=SECRET for details"}}')
     assert "SECRET" not in text and "pw@" not in text and "https://example.com/x" in text
+
+
+# -- adaptive timeout and per-provider cooldown (rehearsal: Gemma p95 93 s, hung requests ran 900 s) ------
+
+def test_effective_timeout_learns_from_successful_latencies():
+    log = EventLog(None, echo=False)
+    gemma = ModelRole("http://x", "m", "K", timeout_s=900, name="gemma")  # the rehearsal's setting
+    proxy = UsageProxy({"coder": [gemma]}, log, key_lookup=KEYS.get)
+    for seconds in (49, 40, 55, 87):
+        proxy._learn_latency(gemma, seconds)
+    assert proxy.effective_timeout(gemma) == 900  # fewer than 5 samples: the configured timeout
+    proxy._learn_latency(gemma, 93)
+    assert proxy.effective_timeout(gemma) == 186  # 2 × p95 (93 s): a hung request now costs 186 s, not 900 s
+    assert [e["text"] for e in of(log, "decision")] == ["timeout (gemma) now 186 s (p95 93 s × 2)"]
+    for _ in range(30):  # a fast spell: never below 60 s; the window keeps the last 30
+        proxy._learn_latency(gemma, 5)
+    assert proxy.effective_timeout(gemma) == 60
+    assert of(log, "decision")[-1]["text"] == "timeout (gemma) now 60 s (p95 5 s × 2)"
+    for _ in range(30):  # a slow spell: never above timeout_s
+        proxy._learn_latency(gemma, 600)
+    assert proxy.effective_timeout(gemma) == 900
+
+
+def test_small_changes_are_not_announced():
+    log = EventLog(None, echo=False)
+    gemma = ModelRole("http://x", "m", "K", timeout_s=900, name="gemma")
+    proxy = UsageProxy({"coder": [gemma]}, log, key_lookup=KEYS.get)
+    for seconds in (90, 90, 90, 90, 90, 92, 95):  # 900 s → 180 s (logged), then 184 s, 190 s (within 20 %)
+        proxy._learn_latency(gemma, seconds)
+    assert len(of(log, "decision")) == 1
+
+
+def test_client_timeout_stays_above_the_sum_of_effective_timeouts():
+    log = EventLog(None, echo=False)
+    a = ModelRole("http://x", "m", "K", timeout_s=200, name="a")
+    b = ModelRole("http://y", "m", "K", timeout_s=900, name="b")
+    proxy = UsageProxy({"coder": [a, b], "planner": [a]}, log, key_lookup=KEYS.get)
+    for _ in range(5):
+        proxy._learn_latency(b, 50)
+    assert proxy.effective_timeout(b) == 100
+    assert proxy.client_timeout("coder") >= proxy.effective_timeout(a) + proxy.effective_timeout(b)
+    assert proxy.client_timeout("planner") >= proxy.effective_timeout(a)
+
+
+def test_upstream_call_uses_the_learned_timeout(pair, monkeypatch):
+    _, _, _, proxy = pair
+    import v2.usage_proxy as module
+    seen = []
+    real = module.urllib.request.urlopen
+
+    def spy(request, *args, **kwargs):
+        if "/coder/" not in request.full_url:
+            seen.append(kwargs.get("timeout"))
+        return real(request, *args, **kwargs)
+
+    monkeypatch.setattr(module.urllib.request, "urlopen", spy)
+    for _ in range(5):
+        post(proxy)  # five quick successes (well under a second each)
+    post(proxy)
+    assert seen[:5] == [600] * 5 and seen[5] == 60  # clamp(2 × p95, 60, 600)
+
+
+def test_hung_provider_cooldown_is_per_provider_and_defaults_to_300():
+    assert ModelRole("u", "m", "K").cooldown_s == 300
+
+
+def test_cooldown_s_is_read_from_the_config(tmp_path):
+    path = tmp_path / "f.toml"
+    path.write_text('[providers.gemma]\nbase_url = "u"\nmodel = "m"\nkey_env = "K"\ncooldown_s = 120\n'
+                    '[models.default]\nprovider = "gemma"\n', encoding="utf-8")
+    assert load_settings(path).role("coder").cooldown_s == 120
+
+
+def test_503s_keep_the_provider_out_for_its_cooldown(pair):
+    primary, backup, log, proxy = pair
+    proxy.chains["coder"][0].cooldown_s = 120
+    primary.script = [(503, {"error": "busy"}, {})] * 3
+    post(proxy)
+    until, _ = proxy._down["gemma"]
+    assert 100 < until - time.monotonic() <= 120
