@@ -22,6 +22,7 @@ from v2.engine import AiderEngine
 from v2.inbox import submit_to_repo
 from v2.llm_roles import make_role_ask
 from v2.orchestrator import run_v2
+from v2.reporter import Reporter
 from v2.repo import GitError, GitHub, current_branch, git, prepare_workspace
 from v2.settings import Settings, load_settings
 from v2.usage_proxy import UsageProxy
@@ -112,12 +113,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         asks = {role: make_role_ask(proxy, role, settings.role(role).model) for role in ROLES}
         github = GitHub() if settings.git.use_github_prs else None
         status = run_v2(repo, problem, settings, asks, AiderEngine(settings, proxy), github,
-                        human=None if args.auto else terminal_question, reporter=None, proxy=proxy,
+                        human=None if args.auto else terminal_question, reporter=make_reporter(settings), proxy=proxy,
                         change_url=args.change_url)
     finally:
         proxy.stop()
     print_outcome(repo, status)
     return 0 if status == "DONE" else 1
+
+
+def make_reporter(settings: Settings) -> Reporter | None:
+    """The progress reporter when `[report] url` is set; otherwise None (nothing is reported)."""
+    return Reporter(settings) if settings.report.url else None
 
 
 def run_fake(args: argparse.Namespace) -> int:
