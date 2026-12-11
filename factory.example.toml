@@ -21,20 +21,24 @@ price_out_per_m = 0.0       # USD per million output tokens
 # model = "gemma-4-31b-it"
 # key_env = "Gemini_API_Key"
 # reasoning_tag = "thought"   # Gemma writes its reasoning inline as <thought>...</thought>; we strip it
-# timeout_s = 900             # Gemma is slow (30-100 s per reply)
+# timeout_s = 200             # ceiling per request: Gemma answered in p50 49 s / p95 93 s / max 151 s (151 × 1.3)
+# cooldown_s = 300            # after persistent 5xx/timeouts, try this provider again after 5 min (default 300)
 # edit_format = "whole"       # safer for weaker models on small files
 
 # Backup providers (failover). When a provider runs out of quota or credits (HTTP 402, a 429 that says
 # "per day"/"quota"/"credits", or a reset hours away), or keeps failing (5xx, timeouts after 2 retries),
 # the usage proxy switches the role to the next provider in `fallbacks` and replays the request.
 # A fallback whose key env var is not set is skipped. EXAMPLES: check model names and free tiers first.
+# Timeouts adapt per provider: after 5 successful answers the request timeout becomes clamp(2 × p95 of the last
+# 30 latencies, 60 s, timeout_s), so a hung request no longer costs the full timeout_s.
 #
 # [providers.gemma]           # Gemma 4 (open-weight) via the Gemini API key
 # base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
 # model = "gemma-4-31b-it"
 # key_env = "Gemini_API_Key"
 # reasoning_tag = "thought"
-# timeout_s = 900
+# timeout_s = 200
+# cooldown_s = 300
 #
 # [providers.groq]            # example: an open-weight model on Groq's free tier
 # base_url = "https://api.groq.com/openai/v1"
@@ -118,4 +122,4 @@ deadline_minutes = 150
 install_s = 600
 test_s = 300
 lint_s = 120
-aider_s = 600
+aider_s = 600     # one Aider run; raised automatically to the coder's request timeout (failover chain) + 120 s
