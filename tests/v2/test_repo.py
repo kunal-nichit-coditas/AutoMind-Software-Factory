@@ -259,3 +259,16 @@ def test_env_files_never_reach_git_objects(work):
 def test_commit_all_skips_when_only_env_files_changed(work):
     (work / ".env.local").write_text("SECRET=1\n", encoding="utf-8")
     assert r.commit_all(work, "nothing") is None
+
+
+def test_commit_paths_commits_only_its_folders_never_env(work):
+    (work / ".factory").mkdir()
+    (work / ".factory/notes.md").write_text("n\n", encoding="utf-8")
+    (work / ".factory/.env").write_text("SECRET=1\n", encoding="utf-8")
+    (work / ".factory/log.jsonl").write_text("{}\n", encoding="utf-8")
+    (work / "other.txt").write_text("not mine\n", encoding="utf-8")
+    assert r.commit_paths(work, [".factory"], "chore: notes") is not None
+    tracked = r.git(["ls-files"], work).splitlines()
+    assert ".factory/notes.md" in tracked and ".factory/log.jsonl" in tracked
+    assert ".factory/.env" not in tracked and "other.txt" not in tracked
+    assert r.commit_paths(work, [".factory"], "chore: again") is None

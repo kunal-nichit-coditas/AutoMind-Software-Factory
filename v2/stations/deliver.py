@@ -1,0 +1,183 @@
+"""Deliver station: write `.factory/REPORT.md`, commit the factory's record, open the final PR.
+
+The report is built from the event log (the single source of truth): tokens per role, change
+requests, human inputs and PR links all come from events, so it matches what the dashboard showed.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from pathlib import Path
+
+from v2.repo import GitError, GitHub, commit_count, commit_paths, git, integrate
+from v2.runctx2 import RunV2
+from v2.stations.accept import AcceptResult, ac_lines
+from v2.tasks import Task
+
+EVENT_LOG = ".factory/events.jsonl"  # the live log: never tracked
+PR_BODY_CHARS = 60_000  # GitHub refuses bodies over 65 536 characters
+DELIVERS_CODE = ("DONE", "PARTIAL")  # only these statuses bring the work into the default branch
+
+
+def _cell(text) -> str:
+    return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+def _tokens_by_role(run: RunV2) -> dict[str, list[int]]:
+    """role -> [calls, prompt tokens, completion tokens], from the llm_usage events."""
+    totals: dict[str, list[int]] = {}
+    for event in run.log.since(0):
+        if event["type"] == "llm_usage":
+            row = totals.setdefault(str(event.get("role") or "?"), [0, 0, 0])
+            row[0] += 1
+            row[1] += event.get("prompt_tokens") or 0
+            row[2] += event.get("completion_tokens") or 0
+    return totals
+
+
+def _cost(run: RunV2, role: str, tokens_in: int, tokens_out: int) -> float:
+    """Estimated cost from the price table in factory.toml (0 when the role has no prices)."""
+    try:
+        model = run.settings.role(role)
+    except KeyError:
+        return 0.0
+    return (tokens_in * model.price_in_per_m + tokens_out * model.price_out_per_m) / 1_000_000
+
+
+def build_report(run: RunV2, status: str, problem: str, spec: str, tasks: list[Task],
+                 acceptance: AcceptResult | None, commits: int | None) -> str:
+    """The whole REPORT.md text."""
+    events = run.log.since(0)
+    minutes = run.elapsed_s() / 60
+    done = [t for t in tasks if t.status == "done"]
+    pr_by_task = {e.get("id"): e for e in events if e["type"] == "pr"}
+
+    lines = [f"# AutoMind run report: {status}", "",
+             f"- Run: `{run.run_id}` on branch `{run.integration_branch}`",
+             f"- Finished: {time.strftime('%Y-%m-%d %H:%M')}; elapsed {minutes:.1f} min",
+             f"- Tasks done: {len(done)}/{len(tasks)}",
+             f"- Commits on the integration branch: {commits if commits is not None else 'unknown'}",
+             "", "## Problem", "", problem.strip()[:2000] or "(none)", ""]
+
+    lines += ["## Acceptance criteria", ""]
+    if acceptance is None:
+        lines += ["Not checked (no finished work to accept).", ""]
+    else:
+        texts = ac_lines(spec)
+        lines += ["| AC | Met | Criterion |", "| --- | --- | --- |"]
+        lines += [f"| {ac} | {'yes' if met else 'NO'} | {_cell(texts.get(ac, ''))} |"
+                  for ac, met in acceptance.acs.items()]
+        lines += ["", f"Reviewer notes: {acceptance.notes or '(none)'}", ""]
+        lines += ["## Tests", "", f"- Tests: {acceptance.test_summary} (ok: {acceptance.tests_ok})",
+                  f"- Lint not worse than baseline: {acceptance.lint_ok}", ""]
+
+    lines += ["## Tasks", "", "| ID | Title | Status | PR / merge |", "| --- | --- | --- | --- |"]
+    for task in tasks:
+        pr = pr_by_task.get(task.id)
+        link = (pr.get("url") or pr.get("mode", "")) if pr else ""
+        lines.append(f"| {task.id} | {_cell(task.title)} | {task.status} | {_cell(link)} |")
+    lines.append("")
+
+    received = [e for e in events if e["type"] == "change_request_received"]
+    applied = {e.get("id"): e.get("summary", "") for e in events if e["type"] == "change_request_applied"}
+    lines += ["## Change requests", ""]
+    lines += [f"- {e.get('id')}: {_cell(e.get('text', ''))[:300]} → "
+              f"{'applied: ' + _cell(applied[e.get('id')]) if e.get('id') in applied else 'not applied'}"
+              for e in received] or ["- none"]
+    lines.append("")
+
+    lines += ["## Human inputs", ""]
+    lines += [f"- Q: {_cell(e.get('question', ''))} → A: {_cell(e.get('answer', ''))}"
+              for e in events if e["type"] == "human_input"] or ["- none (fully autonomous)"]
+    lines.append("")
+
+    lines += ["## Tokens and cost", "", "| Role | Calls | Tokens in | Tokens out | Est. cost (USD) |",
+              "| --- | --- | --- | --- | --- |"]
+    total_cost = 0.0
+    for role, (calls, tokens_in, tokens_out) in sorted(_tokens_by_role(run).items()):
+        cost = _cost(run, role, tokens_in, tokens_out)
+        total_cost += cost
+        lines.append(f"| {role} | {calls} | {tokens_in} | {tokens_out} | {cost:.4f} |")
+    lines += ["", f"Total estimated cost: {total_cost:.4f} USD", ""]
+
+    links = [e.get("url") for e in events if e["type"] == "pr" and e.get("url")]
+    lines += ["## Pull requests", ""] + ([f"- {url}" for url in links] or ["- none (local merges)"])
+    lines += ["", "The final pull request (integration → default branch) is opened right after this report.", ""]
+    return "\n".join(lines)
+
+
+def deliver(run: RunV2, status: str, problem: str, spec: str, tasks: list[Task],
+            acceptance: AcceptResult | None, default: str, github: GitHub | None) -> str:
+    """Write the report, commit `.factory/` with a snapshot of the event log, open the final PR.
+
+    Always ends on the default branch, so the next run starts from it. Returns the status.
+    """
+    run.log.emit("stage", name="deliver")
+    commits = commit_count(run.repo, default)
+    run.save("REPORT.md", build_report(run, status, problem, spec, tasks, acceptance, commits))
+    run.log.emit("run_finished", status=status)
+
+    # The live log is never tracked (a rerun appends to it); the run's record is a copy of it.
+    snapshot = f"runs/{run.run_id}/events.jsonl"
+    run.save(snapshot, (run.factory_dir / "events.jsonl").read_text(encoding="utf-8"))
+    commit_paths(run.repo, [".factory"], "chore(factory): run report")
+    outcome = _final_pr(run, status, default, github)
+    git(["checkout", default], run.repo, check=False)
+
+    if outcome:
+        run.log.emit("pr", id="final", mode=outcome.get("mode"), url=outcome.get("pr_url"),
+                     merged=outcome.get("merged"), sha=outcome.get("sha"), pr_open=outcome.get("pr_open"))
+        if outcome.get("error"):
+            run.log.emit("decision", text=f"final PR: {outcome['error']}")
+    else:
+        run.log.emit("decision", text=f"status {status} → no final PR; the work stays on {run.integration_branch}")
+    return status
+
+
+def archive_live_log(factory_dir: Path) -> None:
+    """Before a new run opens the live log: move a previous run's log to `runs/<its run id>/`.
+
+    If Deliver already committed a snapshot there, the live copy is simply removed.
+    """
+    live = Path(factory_dir) / "events.jsonl"
+    if not live.is_file():
+        return
+    run_id = time.strftime("%Y%m%d-%H%M%S", time.localtime(live.stat().st_mtime))
+    for line in live.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get("type") == "run_started" and event.get("run_id"):
+            run_id = re.sub(r"[^\w.-]", "_", str(event["run_id"]))
+            break
+    target = Path(factory_dir) / "runs" / run_id / "events.jsonl"
+    if target.exists():
+        live.unlink()
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(live, target)
+
+
+def _final_pr(run: RunV2, status: str, default: str, github: GitHub | None) -> dict | None:
+    """Integration branch → default branch: merged when `merge_final`, else a PR left open. Never raises."""
+    if status not in DELIVERS_CODE:
+        return None
+    title = f"AutoMind run {run.run_id}: {status}"
+    body = (run.factory_dir / "REPORT.md").read_text(encoding="utf-8")[:PR_BODY_CHARS]
+    try:
+        if run.settings.git.merge_final:
+            return integrate(run.repo, run.integration_branch, default, title, body, github)
+        if github is not None and github.available(run.repo):
+            github.push(run.repo, default)
+            github.push(run.repo, run.integration_branch)
+            url = github.open_pr(run.repo, run.integration_branch, default, title, body)
+            return {"mode": "pr", "pr_url": url, "merged": False, "sha": None, "pr_open": True}
+        return {"mode": "local", "pr_url": None, "merged": False, "sha": None, "pr_open": False,
+                "error": f"merge_final is off and GitHub is unavailable → merge {run.integration_branch} yourself"}
+    except GitError as exc:
+        git(["merge", "--abort"], run.repo, check=False)
+        return {"mode": "failed", "pr_url": None, "merged": False, "sha": None, "pr_open": False,
+                "error": f"could not deliver ({str(exc)[-300:]}) → the work stays on {run.integration_branch}"}
