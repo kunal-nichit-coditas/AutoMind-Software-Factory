@@ -6,6 +6,7 @@ applies_when_text: ["react", "vue", "svelte", "angular"]
 violation_deps: ["@mui/material", "antd", "@chakra-ui/react", "@mantine/core", "react-bootstrap", "semantic-ui-react"]
 violation_text: []
 required_text: []
+min_text_markers: 1
 ---
 # Sunset UI (Coditas UI component library)
 

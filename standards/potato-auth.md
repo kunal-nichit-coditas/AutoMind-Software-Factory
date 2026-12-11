@@ -3,7 +3,7 @@ id: potato-auth
 title: Login with Coditas (Potato)
 applies_when_files: ["package.json", "*.py", "*.ts", "*.tsx", "*.js", "*.jsx", "*.go", "*.java"]
 applies_when_text: ["login", "signin", "sign-in", "auth", "oauth", "session", "passport", "jwt"]
-violation_deps: ["next-auth", "@auth/core", "firebase", "passport-local", "@clerk/", "auth0", "@supabase/auth", "keycloak-js"]
+violation_deps: ["passport-local", "@clerk/", "@auth0/", "auth0*", "@supabase/auth*", "keycloak-js"]
 violation_text: ["bcrypt.compare(", "passport.use(new LocalStrategy"]
 required_text: ["potato.coditas.org"]
 ---
@@ -22,15 +22,15 @@ identity layer. Login is Google Workspace, limited to `@coditas.com`. Never buil
   in the callback).
 - Verifier: 43-128 URL-safe chars; challenge = base64url(SHA-256(verifier)). The verifier stays on the server.
 - Token exchange `POST /auth/token` (JSON): `grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`,
-  `client_secret`, `code_verifier`. It needs the client secret, so do the exchange server-side.
+  `client_secret`, `code_verifier`. Because it needs the client secret, doing the exchange server-side is an inference (the docs do not spell it out).
 - Token response: `access_token`, `id_token`, `refresh_token`, `token_type: Bearer`, `expires_in` (7 days).
   Refresh with `grant_type=refresh_token`; refresh tokens rotate and expire after 30 days of inactivity.
 - Logout: `POST /auth/logout` with Bearer token and `{"refresh_token": ...}`, then clear access, ID and refresh
   tokens from storage (localStorage, cookies, ...).
 - Registration: `POST /auth/applications` (name, description, environment, appType, adminId, callbackUrls) returns
   `clientId` and `clientSecret` (shown once). Only registered callback URLs work (example `http://localhost:5173/callback`).
-- Environment variable names: `POTATO_CLIENT_ID`, `POTATO_CLIENT_SECRET`. Never hard-code the secret or ship it to a browser bundle.
-- UI text on the sign-in button: "Login with Coditas".
+- Environment variable names `POTATO_CLIENT_ID` and `POTATO_CLIENT_SECRET` come from the docs for the API-gateway register action: a convention to reuse, not a mandate for login. Never hard-code the secret or ship it to a browser bundle (the secret is shown only once).
+- Button text "Login with Coditas" (an inference from the product name, not a documented requirement).
 
 ## Compliance signals (grep)
 `potato.coditas.org`, `/auth/token`, `/auth/userinfo`, `/auth/logout`, `code_challenge`, `S256`, `code_verifier`,
@@ -40,11 +40,16 @@ identity layer. Login is Google Workspace, limited to `@coditas.com`. Never buil
 From the docs: an authorize request without `code_challenge`/S256 or `state` (or `state` never verified); client
 secret in source or the browser bundle; logout that does not call `/auth/logout` or leaves tokens in storage.
 General reasoning (not in the docs): other identity providers or libraries (Auth0, Firebase Auth, Cognito, Clerk,
-next-auth with a non-Potato provider, passport-local), username/password forms, accounts not restricted to
+passport-local, Keycloak, Supabase Auth), username/password forms, accounts not restricted to
 `@coditas.com`, an `id_token` used without verifying its signature against the JWKS, implicit flow
 (`response_type=token`).
 
+## Not blocked automatically
+`next-auth`, `@auth/core` and `firebase` are NOT in the gate's blocked list: Potato has no SDK, so a custom OIDC
+provider in next-auth pointed at Potato may be compliant, and Firebase may be used for non-auth features. Using them
+with a non-Potato login provider is still a violation (the reviewer judges this).
+
 ## Gaps (not in the docs; do not invent)
-No official SDK. The callback path is not fixed (docs use both `/callback` and `/auth/callback`). Unknown: userinfo
+No standard env var names for login (only the gateway-action ones above). No official SDK. The callback path is not fixed (docs use both `/callback` and `/auth/callback`). Unknown: userinfo
 response fields, id_token claims, whether public clients (SPA/mobile) may omit the client secret, id_token
 verification guidance, rate limits, post-logout redirect. State assumptions on these explicitly.

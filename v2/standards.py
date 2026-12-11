@@ -10,19 +10,23 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from fnmatch import fnmatch
+from fnmatch import fnmatch, fnmatchcase
 from pathlib import Path, PurePosixPath
 
 import config
 from v2.repo import git
 
 GUIDANCE_CHARS = 4000
+TOTAL_GUIDANCE_CHARS = 6000  # across all applicable standards in one prompt
+MAX_BASELINE_VIOLATIONS = 10
+DEFAULT_MIN_MARKERS = 2  # distinct text markers needed (a problem/spec mention is enough on its own)
 MAX_SCAN_FILES = 400
 MAX_SCAN_BYTES = 200_000
 LINE_CHARS = 120
 LIST_KEYS = ("applies_when_files", "applies_when_text", "violation_deps", "violation_text", "required_text")
 MANIFEST_NAMES = ("package.json", "pyproject.toml", "go.mod", "pom.xml", "setup.py", "Pipfile")
 MANIFEST_PATTERN = re.compile(r"(requirements.*\.txt|build\.gradle.*)$")
+SECRET_VALUE = re.compile(r"(\w*(?:key|secret|token)\w*\s*[=:]\s*)\S.*", re.I)
 LOCKFILE = re.compile(r"(\.lock|-lock\.json|-lock\.yaml|\.min\.js|go\.sum)$")
 
 
@@ -35,6 +39,7 @@ class Standard:
     violation_deps: list[str] = field(default_factory=list)
     violation_text: list[str] = field(default_factory=list)
     required_text: list[str] = field(default_factory=list)
+    min_text_markers: int = DEFAULT_MIN_MARKERS  # distinct applies_when_text markers the repo must contain
     guidance: str = ""
 
 
@@ -44,7 +49,7 @@ class Violation:
     title: str
     path: str
     what: str  # the dependency name or text that is not allowed
-    line: str  # the offending line, trimmed
+    line: str  # the offending line, trimmed, with anything after KEY=/SECRET=/TOKEN= redacted
 
     def message(self) -> str:
         return (f"Standards violation [{self.standard_id}] {self.title}: {self.path} adds `{self.what}` "
@@ -67,8 +72,11 @@ def _parse_value(raw: str) -> str:
     return raw
 
 
-def parse_standard(text: str) -> Standard | None:
-    """Parse one standard file; None when the front-matter block or its `id` is missing."""
+def parse_standard(text: str, log=None, name: str = "") -> Standard | None:
+    """Parse one standard file; None when the front-matter block or its `id` is missing.
+
+    A list must sit on one line; a multi-line list is ignored (with a decision when `log` is given).
+    """
     match = re.match(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)(.*)\Z", text.replace("\r\n", "\n"), re.S)
     if not match:
         return None
@@ -78,11 +86,18 @@ def parse_standard(text: str) -> Standard | None:
         if not sep or not key.strip() or line.lstrip().startswith("#"):
             continue
         key, raw = key.strip(), raw.strip()
+        if raw.startswith("[") and not raw.endswith("]"):
+            if log is not None:
+                log.emit("decision", text=f"standards: {name or 'a file'}: list `{key}` must be on one line → ignored")
+            continue
         meta[key] = _parse_list(raw) if raw.startswith("[") else _parse_value(raw)
     if not meta.get("id"):
         return None
     lists = {k: meta[k] for k in LIST_KEYS if isinstance(meta.get(k), list)}
-    return Standard(id=str(meta["id"]), title=str(meta.get("title") or meta["id"]),
+    extra = {}
+    if str(meta.get("min_text_markers", "")).isdigit():
+        extra["min_text_markers"] = int(meta["min_text_markers"])
+    return Standard(id=str(meta["id"]), title=str(meta.get("title") or meta["id"]), **extra,
                     guidance=match.group(2).strip()[:GUIDANCE_CHARS], **lists)
 
 
@@ -97,7 +112,7 @@ def load_standards(folder: Path, log=None) -> list[Standard]:
     for path in sorted(Path(folder).glob("*.md")):
         if path.name.lower() == "readme.md":
             continue
-        standard = parse_standard(path.read_text(encoding="utf-8", errors="replace"))
+        standard = parse_standard(path.read_text(encoding="utf-8", errors="replace"), log, path.name)
         if standard is None:
             if log is not None:
                 log.emit("decision", text=f"standards: {path.name} has no valid front-matter (id) → skipped")
@@ -106,19 +121,42 @@ def load_standards(folder: Path, log=None) -> list[Standard]:
     return found
 
 
+_CACHE: dict[tuple, list[Standard]] = {}
+
+
+def _load_cached(folder: Path, log=None) -> list[Standard]:
+    """load_standards, remembered while the folder's files are unchanged (prompts ask for them many times a run)."""
+    folder = Path(folder)
+    stamp = tuple((p.name, p.stat().st_mtime_ns) for p in sorted(folder.glob("*.md"))) if folder.is_dir() else ()
+    key = (str(folder.resolve()), stamp)
+    if key not in _CACHE:
+        _CACHE[key] = load_standards(folder, log)
+    return _CACHE[key]
+
+
 def applicable_standards(info, settings, log=None) -> list[Standard]:
     """The standards Scout found applicable (`info.standards`), loaded; nothing when disabled."""
     if not settings.standards.enabled or not info.standards:
         return []
-    by_id = {s.id: s for s in load_standards(standards_dir(settings), log)}
+    by_id = {s.id: s for s in _load_cached(standards_dir(settings), log)}
     return [by_id[i] for i in info.standards if i in by_id]
 
 
+def _cut(text: str, limit: int, sid: str) -> str:
+    """Cut at a line end to fit `limit`, marking where the full text is."""
+    if len(text) <= limit:
+        return text
+    mark = f"\n… (see standards/{sid}.md)"
+    head = text[:max(limit - len(mark), 0)]
+    return (head.rsplit("\n", 1)[0] if "\n" in head else head).rstrip() + mark
+
+
 def guidance_section(standards: list[Standard]) -> str:
-    """The prompt block for the applicable standards ('' when there are none)."""
+    """The prompt block for the applicable standards ('' when there are none); 6000 chars in all."""
     if not standards:
         return ""
-    parts = [f"### {s.title} (`{s.id}`)\n{s.guidance}" for s in standards]
+    share = TOTAL_GUIDANCE_CHARS // len(standards)
+    parts = [f"### {s.title} (`{s.id}`)\n{_cut(s.guidance, share, s.id)}" for s in standards]
     return ("## Project standards (they apply to this codebase; follow them)\n\n" + "\n\n".join(parts))
 
 
@@ -150,18 +188,28 @@ def _glob_match(path: str, patterns: list[str]) -> bool:
     return any(fnmatch(path, g) or fnmatch(name, g) for g in patterns)
 
 
+def _has_marker(marker: str, text: str) -> bool:
+    """Whole-word, case-insensitive match (`auth` is not in `author`)."""
+    return re.search(r"(?<!\w)" + re.escape(marker.lower()) + r"(?!\w)", text.lower()) is not None
+
+
 def detect_applicable(standards: list[Standard], repo: Path, files: list[str], problem: str = "") -> list[str]:
-    """Ids of the standards that apply: a file glob AND a text marker match, or the problem mentions a marker."""
-    problem = problem.lower()
-    mentioned = {s.id for s in standards if any(m.lower() in problem for m in s.applies_when_text)}
+    """Ids of the standards that apply.
+
+    Either the problem mentions one of the markers, or a tracked file matches a file glob AND the repo's
+    text contains at least `min_text_markers` distinct markers (default 2, so one stray word is not enough).
+    """
+    mentioned = {s.id for s in standards if any(_has_marker(m, problem) for m in s.applies_when_text)}
     pending = {s.id: s for s in standards if s.id not in mentioned
                and s.applies_when_text and any(_glob_match(f, s.applies_when_files) for f in files)}
+    found: dict[str, set[str]] = {sid: set() for sid in pending}
     hit = set(mentioned)
     if pending:
         for path, text in _texts(repo, files):
             haystack = path.lower() + "\n" + text
             for sid, std in list(pending.items()):
-                if any(m.lower() in haystack for m in std.applies_when_text):
+                found[sid] |= {m for m in std.applies_when_text if m not in found[sid] and _has_marker(m, haystack)}
+                if len(found[sid]) >= min(std.min_text_markers, len(std.applies_when_text)):
                     hit.add(sid)
                     del pending[sid]
             if not pending:
@@ -171,8 +219,7 @@ def detect_applicable(standards: list[Standard], repo: Path, files: list[str], p
 
 def mentions_marker(standards: list[Standard], text: str) -> list[str]:
     """Ids of the standards whose markers appear in `text` (used on the spec)."""
-    text = text.lower()
-    return [s.id for s in standards if any(m.lower() in text for m in s.applies_when_text)]
+    return [s.id for s in standards if any(_has_marker(m, text) for m in s.applies_when_text)]
 
 
 def is_manifest(path: str) -> bool:
@@ -180,21 +227,66 @@ def is_manifest(path: str) -> bool:
     return name in MANIFEST_NAMES or bool(MANIFEST_PATTERN.match(name))
 
 
-def _dep_regex(dep: str) -> re.Pattern:
-    """The dependency name as a token: not glued to a longer word on the left, nor (unless it ends in `/`) on the right."""
-    tail = "" if not dep[-1].isalnum() else r"(?!\w)"
-    return re.compile(r"(?<![\w.-])" + re.escape(dep) + tail, re.I)
+# ------------------------------------------------------------------ violations
+
+def _dep_names(path: str, line: str) -> list[str]:
+    """Dependency names declared on one manifest line (lower case); [] for anything that is not an entry.
+
+    package.json: `"name": "version"` pairs (so keywords, descriptions and URLs do not count);
+    pom.xml: artifactId; go.mod: the module path; gradle: parts of quoted `group:name:version`;
+    requirements/pyproject/Pipfile/setup.py: the name at the start of the entry, `#` comments skipped.
+    """
+    file = PurePosixPath(path).name.lower()
+    text = line.strip()
+    if not text or text.startswith(("#", "//")):
+        return []
+    if file == "package.json":
+        return [k.lower() for k in re.findall(r'"([^"\s]+)"\s*:\s*"[^"]*"', text)]
+    if file == "pom.xml":
+        return [m.lower() for m in re.findall(r"<artifactId>\s*([^<\s]+)\s*</artifactId>", text)]
+    if file == "go.mod":
+        words = re.sub(r"^require\s+", "", text).split()
+        skip = ("module", "go", "toolchain", "replace", "exclude", "retract", "(", ")")
+        return [words[0].lower()] if words and words[0] not in skip else []
+    if file.startswith("build.gradle"):
+        return [part.lower() for quoted in re.findall(r"[\"']([^\"']+)[\"']", text) for part in quoted.split(":")]
+    if text.startswith("-"):
+        return []
+    match = re.match(r"[\"']?([A-Za-z0-9][A-Za-z0-9_.\-]*)", text)
+    return [re.sub(r"[_.]+", "-", match.group(1)).lower()] if match else []
 
 
-def _line_violations(standards: list[Standard], path: str, line: str) -> list[Violation]:
+def _dep_hit(std: Standard, name: str) -> str:
+    """The violation_deps entry that `name` matches: exact, `prefix/` for scoped packages, or a `*` wildcard."""
+    for dep in std.violation_deps:
+        pattern = dep.lower()
+        if (fnmatchcase(name, pattern) if "*" in pattern
+                else name.startswith(pattern) if pattern.endswith("/") else name == pattern):
+            return dep
+    return ""
+
+
+def _redact(line: str) -> str:
+    """Hide whatever follows `KEY=`, `SECRET=` or `TOKEN=` (also `:`), so a gate message never echoes a secret."""
+    return SECRET_VALUE.sub(lambda m: m.group(1) + "[redacted]", line)
+
+
+def _file_violations(standards: list[Standard], path: str, added: list[str], removed: list[str]) -> list[Violation]:
+    """Violations on the added lines of one file; an entry that was already there (re-indented, new comma,
+    version bump) does not count as added."""
+    manifest = is_manifest(path)
+    removed_names = {n for line in removed for n in _dep_names(path, line)} if manifest else set()
+    removed_text = {line.strip().rstrip(",") for line in removed}
     found = []
-    for std in standards:
-        what = ""
-        if is_manifest(path):
-            what = next((d for d in std.violation_deps if _dep_regex(d).search(line)), "")
-        what = what or next((t for t in std.violation_text if t in line), "")
-        if what:
-            found.append(Violation(std.id, std.title, path, what, line.strip()[:LINE_CHARS]))
+    for line in added:
+        names = [n for n in _dep_names(path, line) if n not in removed_names] if manifest else []
+        unchanged = line.strip().rstrip(",") in removed_text
+        for std in standards:
+            what = next((n for n in names if _dep_hit(std, n)), "")  # the dependency as written
+            if not what and not unchanged:
+                what = next((t for t in std.violation_text if t in line), "")
+            if what:
+                found.append(Violation(std.id, std.title, path, what, _redact(line.strip()[:LINE_CHARS])))
     return found
 
 
@@ -209,30 +301,43 @@ def _unique(violations: list[Violation]) -> list[Violation]:
 
 
 def find_violations(standards: list[Standard], diff: str) -> list[Violation]:
-    """Violations on the ADDED lines of a unified diff."""
-    found, path = [], ""
+    """Violations a unified diff ADDS (added lines whose dependency or text was not already removed/kept)."""
+    per_file: dict[str, tuple[list[str], list[str]]] = {}
+    path = ""
     for line in diff.splitlines():
         if line.startswith("diff --git"):
             path = ""
         elif line.startswith("+++ "):
             target = line[4:].strip()
             path = "" if target == "/dev/null" else re.sub(r"^b/", "", target)
-        elif line.startswith("+") and path:
-            found += _line_violations(standards, path, line[1:])
+            if path:
+                per_file.setdefault(path, ([], []))
+        elif path and line.startswith("+"):
+            per_file[path][0].append(line[1:])
+        elif path and line.startswith("-"):
+            per_file[path][1].append(line[1:])
+    found = []
+    for file, (added, removed) in per_file.items():
+        found += _file_violations(standards, file, added, removed)
     return _unique(found)
 
 
-def repo_violations(standards: list[Standard], repo: Path, files: list[str]) -> list[Violation]:
-    """Violations already present in the repo (every line counts as added)."""
-    found = []
+def repo_violations(standards: list[Standard], repo: Path, files: list[str],
+                    limit: int = MAX_BASELINE_VIOLATIONS) -> list[Violation]:
+    """Violations already present in the repo (every line counts as added); at most `limit` entries."""
+    found: list[Violation] = []
     for path in _scannable(files):
         try:
-            lines = (Path(repo) / path).read_text(encoding="utf-8", errors="replace").splitlines()
+            with open(Path(repo) / path, "rb") as handle:
+                data = handle.read(MAX_SCAN_BYTES)
         except OSError:
             continue
-        for line in lines:
-            found += _line_violations(standards, path, line)
-    return _unique(found)
+        if b"\0" in data:
+            continue
+        found = _unique(found + _file_violations(standards, path, data.decode("utf-8", errors="replace").splitlines(), []))
+        if len(found) >= limit:
+            break
+    return found[:limit]
 
 
 def required_found(std: Standard, repo: Path, files: list[str]) -> dict[str, bool]:

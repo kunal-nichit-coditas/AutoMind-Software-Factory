@@ -48,7 +48,7 @@ def settings_for(folder, **over) -> Settings:
 
 def node_login_repo(tmp_path, extra=None):
     files = {"package.json": '{"name": "app", "dependencies": {"react": "18"}}\n',
-             "src/login.js": "export const login = () => fetch('/login');\n"}
+             "src/login.js": "export const login = () => fetch('/oauth/session');\n"}
     files.update(extra or {})
     return _commit_repo(tmp_path / "loginrepo", files)
 
@@ -85,7 +85,7 @@ def test_load_standards_skips_bad_files_with_a_decision(tmp_path):
 
 def test_shipped_standards_parse():
     found = {s.id: s for s in load_standards(config.ROOT / "standards")}
-    assert set(found) == {"potato-auth", "sunset-ui"}
+    assert {"potato-auth", "sunset-ui"} <= set(found)
     assert "potato.coditas.org" in found["potato-auth"].required_text
     assert "@mui/material" in found["sunset-ui"].violation_deps
     assert "Login with Coditas" in found["potato-auth"].guidance
@@ -127,7 +127,7 @@ def test_problem_text_can_trigger_a_standard(tmp_path):
 
 
 def test_scout_records_standards_and_baseline_violations(tmp_path):
-    repo = node_login_repo(tmp_path, {"package.json": '{"dependencies": {"react": "18", "next-auth": "4"}}\n'})
+    repo = node_login_repo(tmp_path, {"package.json": '{"dependencies": {"react": "18", "keycloak-js": "4"}}\n'})
     folder = make_dir(tmp_path)
     for src in ("potato-auth", "sunset-ui"):
         (folder / f"{src}.md").write_text((config.ROOT / "standards" / f"{src}.md").read_text(encoding="utf-8"),
@@ -139,7 +139,7 @@ def test_scout_records_standards_and_baseline_violations(tmp_path):
     saved = json.loads((repo / ".factory/codebase.json").read_text(encoding="utf-8"))
     assert saved["standards"] == ["potato-auth", "sunset-ui"]
     notes = (repo / ".factory/01-codebase.md").read_text(encoding="utf-8")
-    assert "## Project standards" in notes and "next-auth" in notes and "already" in notes
+    assert "## Project standards" in notes and "keycloak-js" in notes and "already" in notes
     assert "potato.coditas.org" in notes  # required text reported (as missing)
 
 
@@ -161,13 +161,13 @@ def potato_run(tmp_path, repo=None):
     return run, repo, info, reviewer
 
 
-def test_gate_fails_when_a_task_adds_next_auth(tmp_path):
+def test_gate_fails_when_a_task_adds_a_login_library(tmp_path):
     run, repo, info, _ = potato_run(tmp_path)
     base = head(repo)
-    write(repo, "package.json", '{"name": "app", "dependencies": {"react": "18", "next-auth": "^4.0.0"}}\n')
+    write(repo, "package.json", '{"name": "app", "dependencies": {"react": "18", "keycloak-js": "^4.0.0"}}\n')
     result = run_gates(run, make_task(files_to_edit=["package.json"], no_test=True), info, base)
     assert not result.ok and not result.standards_ok
-    assert "potato-auth" in result.output and "next-auth" in result.output and "package.json" in result.output
+    assert "potato-auth" in result.output and "keycloak-js" in result.output and "package.json" in result.output
     assert "standards FAILED" in result.summary
 
 
@@ -183,7 +183,7 @@ def test_gate_fails_on_a_ui_library_and_on_violation_text(tmp_path):
 
 
 def test_gate_passes_on_pre_existing_violations(tmp_path):
-    repo = node_login_repo(tmp_path, {"package.json": '{"dependencies": {"react": "18", "next-auth": "4"}}\n'})
+    repo = node_login_repo(tmp_path, {"package.json": '{"dependencies": {"react": "18", "keycloak-js": "4"}}\n'})
     run, repo, info, _ = potato_run(tmp_path, repo)
     base = head(repo)
     write(repo, "src/other.js", "export const other = 1;\n")
@@ -195,19 +195,100 @@ def test_gate_ignores_standards_that_do_not_apply(tmp_path):
     run, repo, info, _ = potato_run(tmp_path)
     info.standards = []
     base = head(repo)
-    write(repo, "package.json", '{"dependencies": {"next-auth": "4"}}\n')
+    write(repo, "package.json", '{"dependencies": {"keycloak-js": "4"}}\n')
     assert run_gates(run, make_task(files_to_edit=["package.json"], no_test=True), info, base).ok
 
 
 def test_find_violations_checks_manifests_for_deps_and_any_file_for_text():
-    std = Standard(id="s", title="S", violation_deps=["auth0", "@clerk/"], violation_text=["evil("])
+    std = Standard(id="s", title="S", violation_deps=["auth0*", "@clerk/"], violation_text=["evil("])
     diff = ("diff --git a/requirements.txt b/requirements.txt\n+++ b/requirements.txt\n+auth0-python==4\n"
             "-auth0-old==1\n"
             "diff --git a/notes.md b/notes.md\n+++ b/notes.md\n+we use auth0 here\n+evil(x)\n"
             "diff --git a/package.json b/package.json\n+++ b/package.json\n+    \"@clerk/nextjs\": \"1\"\n")
     found = find_violations([std], diff)
     assert [v.path for v in found] == ["requirements.txt", "notes.md", "package.json"]
-    assert [v.what for v in found] == ["auth0", "evil(", "@clerk/"]
+    assert [v.what for v in found] == ["auth0-python", "evil(", "@clerk/nextjs"]
+
+
+def pkg_diff(removed, added, path="package.json"):
+    body = "".join(f"-{r}\n" for r in removed) + "".join(f"+{a}\n" for a in added)
+    return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,3 +1,3 @@\n{body}"
+
+
+FIREBASE = Standard(id="s", title="S", violation_deps=["firebase", "antd"])
+
+
+def test_existing_dependency_line_that_merely_changes_is_not_an_addition():
+    comma = pkg_diff(['    "firebase": "9"'], ['    "firebase": "9",', '    "zod": "3"'])
+    bump = pkg_diff(['    "firebase": "9.0.0",'], ['    "firebase": "10.1.0",'])
+    indent = pkg_diff(['  "firebase": "9"'], ['      "firebase": "9"'])
+    assert find_violations([FIREBASE], comma) == []
+    assert find_violations([FIREBASE], bump) == []
+    assert find_violations([FIREBASE], indent) == []
+    assert [v.what for v in find_violations([FIREBASE], pkg_diff([], ['    "firebase": "9",']))] == ["firebase"]
+
+
+def test_only_real_dependency_entries_count():
+    for line in ('  "keywords": ["antd", "firebase"],', '  "description": "built with firebase",',
+                 '  "repository": "https://github.com/x/firebase",', '    "antd-style": "3"',
+                 '  "scripts": {"firebase": "firebase deploy"}'.replace('"firebase": "firebase deploy"', '"deploy": "firebase deploy"')):
+        assert find_violations([FIREBASE], pkg_diff([], [line])) == [], line
+    assert find_violations([FIREBASE], pkg_diff([], ['    "antd": "5"']))[0].what == "antd"
+    # python and go manifests: entries anchored at the start, comments skipped, exact names
+    assert find_violations([FIREBASE], pkg_diff([], ["# firebase is not used"], "requirements.txt")) == []
+    assert find_violations([FIREBASE], pkg_diff([], ["firebase-admin==6"], "requirements.txt")) == []
+    assert find_violations([FIREBASE], pkg_diff([], ["Firebase==6"], "requirements.txt"))[0].what == "firebase"
+    assert find_violations([FIREBASE], pkg_diff([], ['    "firebase>=6",'], "pyproject.toml"))[0].what == "firebase"
+    go = Standard(id="g", title="G", violation_deps=["github.com/bad/lib"])
+    assert find_violations([go], pkg_diff([], ["\tgithub.com/bad/lib v1.2.3"], "go.mod"))[0].what == "github.com/bad/lib"
+    assert find_violations([go], pkg_diff([], ["// github.com/bad/lib"], "go.mod")) == []
+
+
+def test_violation_lines_hide_secrets():
+    std = Standard(id="s", title="S", violation_text=["bad("])
+    diff = pkg_diff([], ["x = bad(1)  # API_KEY=sk-123456 and TOKEN: abc"], "app.py")
+    line = find_violations([std], diff)[0].line
+    assert "sk-123456" not in line and "abc" not in line and "[redacted]" in line
+
+
+def test_markers_are_whole_words_and_two_are_needed(tmp_path):
+    standards = load_standards(config.ROOT / "standards")
+    one = _commit_repo(tmp_path / "one", {"app.py": "# the author wrote a login helper\n"})
+    assert detect_applicable(standards, one, ["app.py"]) == []  # one marker only; "author" is not "auth"
+    two = _commit_repo(tmp_path / "two", {"app.py": "# login with oauth\n"})
+    assert detect_applicable(standards, two, ["app.py"]) == ["potato-auth"]
+    assert detect_applicable(standards, one, ["app.py"], "Add auth") == ["potato-auth"]  # a mention is enough
+
+
+def test_guidance_budget_and_clean_cut():
+    from v2.standards import guidance_section
+    big = [Standard(id=f"s{i}", title=f"S{i}", guidance="line of guidance\n" * 400) for i in range(3)]
+    text = guidance_section(big)
+    assert len(text) < 6400 and text.count("… (see standards/") == 3
+    assert "(see standards/s0.md)" in text and "line of guidance\n…" in text
+
+
+def test_scout_section_is_capped(tmp_path):
+    from v2.standards import scout_section
+    deps = ",\n".join(f'"keycloak-js-{i}": "1"' for i in range(30))
+    repo = _commit_repo(tmp_path / "many", {"package.json": "{\n" + deps + "\n}\n"})
+    std = Standard(id="s", title="S", violation_deps=["keycloak-js-*"])
+    assert scout_section([std], repo, ["package.json"]).count("uses `") == 10
+
+
+def test_unsupported_multiline_list_is_logged_and_ignored(tmp_path):
+    run, repo, _ = make_run(tmp_path)
+    folder = make_dir(tmp_path, a="---\nid: a\nviolation_deps: [one,\n  two]\n---\nbody\n")
+    found = load_standards(folder, run.log)
+    assert found[0].violation_deps == [] and "must be on one line" in decisions(repo)
+
+
+def test_standards_are_cached_until_files_change(tmp_path):
+    from v2.standards import _load_cached
+    folder = make_dir(tmp_path, demo=DOC)
+    assert _load_cached(folder) is _load_cached(folder)
+    (folder / "demo.md").write_text(DOC.replace("Use the demo way.", "Changed."), encoding="utf-8", newline="\n")
+    assert _load_cached(folder)[0].guidance == "Changed."
 
 
 # ------------------------------------------------------------------ prompts
