@@ -78,6 +78,8 @@ PowerShell:
 python automind.py change-request --repo workspaces/practice-py (Get-Content rehearsal/change-request-py.md -Raw)
 ```
 
+If the text contains double quotes, PowerShell mangles them: use the dashboard form instead.
+
 The dashboard form also works. Say "CR received" out loud in the demo: it must show in **Change requests**.
 
 What to watch:
@@ -102,13 +104,47 @@ python automind.py replay workspaces/practice-py --ui
 Record: start/finish times, tokens in/out per role (metrics bar), tasks done/failed, number of reports. Reset with
 `python rehearsal/make_practice_repo.py`.
 
+Optional: rehearse the real GitHub PR path (needs `gh auth status` OK). Without this, the push / PR / merge path is
+only exercised on Saturday; the local-only runs above merge with `git merge --no-ff`.
+
+```
+cd workspaces/practice-py
+gh repo create practice-py-rehearsal --private --source . --push
+cd ../..
+python automind.py run --repo workspaces/practice-py --problem rehearsal/problem-py.md --ui
+```
+
+(JS: the same with `practice-js` / `practice-js-rehearsal`.) The run then opens and merges real PRs on that repo.
+Afterwards delete it: `gh repo delete <owner>/practice-py-rehearsal --yes`.
+
+### Rehearsal with Gemma 4 (free, open-weight) via your Gemini key
+
+Put the key in `.env` as `Gemini_API_Key=...` and use this in `factory.toml`:
+
+```
+[models.default]
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+model = "gemma-4-31b-it"
+key_env = "Gemini_API_Key"
+edit_format = "whole"
+```
+
+Gemini models themselves are NOT allowed on Saturday; only open-weight ones. Gemma 4 is slow (about 30-100 s per
+reply) and emits inline `<thought>` text; Task 15 adds the `reasoning_tag` and `timeout_s` keys for that.
+
+### Rehearsal results (fill in)
+
+| Date | Model | Wall time | Tokens in/out | Tasks done/failed | CR applied? | Reports sent | Notes |
+|---|---|---|---|---|---|---|---|
+|  |  |  |  |  |  |  |  |
+
 Real model run: not yet done because no key was configured when this kit was written. Do Section C once with the
 real key before Saturday and note the timings here.
 
 ## D. Saturday checklist
 
 Morning (once the protocol and endpoints are shared):
-1. In `factory.toml`: the organisers' endpoint(s) and model ids under `[models.*]` (`base_url` should end at `/v1`),
+1. In `factory.toml`: the organisers' endpoint(s) and model ids under `[models.*]` (use the exact base URL the organisers give; OpenAI-compatible endpoints differ, e.g. Google's is `/v1beta/openai/`),
    and the key in `.env`.
 2. Reporting protocol: edit `report_payload(m)` in `v2/reporter.py` (it receives the metrics dict and returns the
    request body; currently it sends the metrics as they are). Set `[report] url`, `team`, and `auth_header` as
@@ -118,7 +154,7 @@ Morning (once the protocol and endpoints are shared):
 
 2-3 pm, when the repo is revealed:
 1. `python automind.py run --repo <github-url> --fork --problem <file|text|url> --ui`
-   (or `git clone <url> workspaces/<name>` and pass `--repo workspaces/<name>`; a clean `main` is required).
+   (or `git clone <url> workspaces/<name>` and pass `--repo workspaces/<name>`; a clean working tree (ignoring `.factory/`) on a non-`automind/` branch is required).
 2. Walk away. When the change request arrives, post it once:
    `python automind.py change-request --repo workspaces/<name> "<text>"` (or the dashboard form, or drop a file into
    `<repo>/.factory/inbox/`).

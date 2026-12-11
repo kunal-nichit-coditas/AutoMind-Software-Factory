@@ -11,7 +11,7 @@ Add a small `src/auth.js` with `requireAuth(token)`:
 3. It returns the payload on success and throws an `Error` with a clear message otherwise (not a string, wrong number of
    parts, payload not JSON, wrong email domain, expired).
 4. Use it in the store: `createStore()` methods `add` and `remove` take a `token` as their first argument and call
-   `requireAuth(token)` before doing anything. `list` and `search` stay public. Update the existing tests.
+   `requireAuth(token)` before doing anything. `list` and `search` stay public. Update the existing tests: `test/notes.test.js` is expected to change.
 
 Do not add a login form, a password check or any new dependency: sign-in itself is handled by Potato, not by this app.
 New behaviour needs tests (build test tokens with `Buffer.from(JSON.stringify(...)).toString('base64url')`).
