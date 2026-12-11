@@ -35,6 +35,12 @@ class GitSettings:
 
 
 @dataclass
+class StandardsSettings:
+    dir: str = "standards"  # relative to the factory root
+    enabled: bool = True
+
+
+@dataclass
 class Limits:
     max_tasks: int = 8
     task_attempts: int = 3
@@ -57,6 +63,7 @@ class Settings:
     report: ReportSettings = field(default_factory=ReportSettings)
     inbox: InboxSettings = field(default_factory=InboxSettings)
     git: GitSettings = field(default_factory=GitSettings)
+    standards: StandardsSettings = field(default_factory=StandardsSettings)
     limits: Limits = field(default_factory=Limits)
     timeouts: Timeouts = field(default_factory=Timeouts)
 
@@ -88,6 +95,7 @@ def load_settings(path: Path | None) -> Settings:
         report=_build(ReportSettings, data.get("report", {})),
         inbox=_build(InboxSettings, data.get("inbox", {})),
         git=_build(GitSettings, data.get("git", {})),
+        standards=_build(StandardsSettings, data.get("standards", {})),
         limits=_build(Limits, data.get("limits", {})),
         timeouts=_build(Timeouts, data.get("timeouts", {})),
     )

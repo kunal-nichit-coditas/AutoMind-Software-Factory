@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from stations.s5_review import parse_verdict
 from v2.runctx2 import RunV2
+from v2.standards import guidance_for
 from v2.stations.scout import CodebaseInfo
 from v2.tasks import Task
 
@@ -16,11 +17,12 @@ conventions, the results of the deterministic gates (lint, tests) and the diff.
 - A defect is: a listed criterion not met, a bug or crash, a missing test the task asked for,
   or a clear break of the codebase's conventions.
 - List each required change concretely (file, what is wrong, what to do).
+- Treat a violation of an applicable project standard as a defect.
 - Never request changes for taste. Put optional ideas under "Notes (non-blocking)" and still approve.
 - The last line of your reply must be exactly `VERDICT: APPROVE` or `VERDICT: CHANGES_REQUESTED`."""
 
 
-def _prompt(task: Task, diff: str, info: CodebaseInfo, gate_summary: str) -> str:
+def _prompt(task: Task, diff: str, info: CodebaseInfo, gate_summary: str, standards: str = "") -> str:
     acs = "\n".join(f"- {ac}" for ac in task.acs) or "- (none listed)"
     if len(diff) > DIFF_CHARS:
         diff = diff[:DIFF_CHARS] + "\n... [diff truncated]"
@@ -28,6 +30,7 @@ def _prompt(task: Task, diff: str, info: CodebaseInfo, gate_summary: str) -> str
             f"## Acceptance criteria for this task\n{acs}\n\n"
             f"## Test expectation\n{'No test required for this task.' if task.no_test else task.test_expectation}\n\n"
             f"## Codebase conventions\n{info.conventions() or '(none recorded)'}\n\n"
+            f"{standards + chr(10) * 2 if standards else ''}"
             f"## Gate results\n{gate_summary or '(not given)'}\n\n"
             f"## Diff\n```diff\n{diff}\n```\n")
 
@@ -37,7 +40,7 @@ def review_task(run: RunV2, task: Task, diff: str, info: CodebaseInfo, gate_summ
 
     A reply without a verdict line counts as CHANGES_REQUESTED.
     """
-    text = run.call("reviewer", "review", SYSTEM, _prompt(task, diff, info, gate_summary))
+    text = run.call("reviewer", "review", SYSTEM, _prompt(task, diff, info, gate_summary, guidance_for(info, run.settings)))
     verdict = parse_verdict(text)
     if verdict is None:
         verdict = "CHANGES_REQUESTED"

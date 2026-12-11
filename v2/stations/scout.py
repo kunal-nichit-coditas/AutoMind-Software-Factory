@@ -14,6 +14,7 @@ from pathlib import Path
 from v2.commands import detect_commands, failing_test_ids, parse_test_counts, run_cmd
 from v2.repo import git
 from v2.runctx2 import RunV2
+from v2.standards import detect_applicable, load_standards, scout_section, standards_dir
 
 MAX_TREE_PATHS = 400
 MAX_TEST_FILES = 50
@@ -61,6 +62,7 @@ class CodebaseInfo:
     lint_available: bool = False
     baseline_lint_ok: bool = True  # lint was clean before we started, so it must stay clean
     notes: str = ""
+    standards: list[str] = field(default_factory=list)  # ids of the project standards that apply
 
     def conventions(self, limit: int = 3000) -> str:
         """The `## Conventions` section of the notes (01-codebase.md), else the notes' head; at most `limit` chars."""
@@ -189,8 +191,8 @@ def _build_prompt(repo: Path, files: list[str], languages: dict, commands: dict,
 
 # ------------------------------------------------------------ station
 
-def scout(run: RunV2, engine=None) -> CodebaseInfo:
-    """Read the repo, run the baseline, ask the model for notes; save 01-codebase.md and codebase.json."""
+def scout(run: RunV2, engine=None, problem: str = "") -> CodebaseInfo:
+    """Read the repo, run the baseline, find applicable project standards, ask the model for notes; save 01-codebase.md and codebase.json."""
     run.log.emit("stage", name="scout")
     files = _list_files(run.repo)
     languages = _language_counts(files)
@@ -210,10 +212,19 @@ def scout(run: RunV2, engine=None) -> CodebaseInfo:
 
     prompt = _build_prompt(run.repo, files, languages, commands, baseline, repo_map)
     notes = run.call("scout", "scout", SYSTEM, prompt)
+    standards, section = [], ""
+    if run.settings.standards.enabled:
+        loaded = load_standards(standards_dir(run.settings), run.log)
+        standards = detect_applicable(loaded, run.repo, files, problem)
+        section = scout_section([s for s in loaded if s.id in standards], run.repo, files)
+        run.log.emit("decision", text=f"project standards that apply: {', '.join(standards) or 'none'}")
+    if section:
+        notes = notes.rstrip() + "\n\n" + section
     run.save("01-codebase.md", notes)
 
     info = CodebaseInfo(commands=commands, languages=languages, tests_available=tests_available,
                         baseline_passed=passed, baseline_failed=failed, baseline_failing=failing,
-                        lint_available=lint_available, baseline_lint_ok=lint_clean, notes=notes)
+                        lint_available=lint_available, baseline_lint_ok=lint_clean, notes=notes,
+                        standards=standards)
     run.save("codebase.json", info.to_json())
     return info

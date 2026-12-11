@@ -4,6 +4,7 @@ import re
 from pathlib import PurePosixPath
 
 from v2.runctx2 import RunV2
+from v2.standards import guidance_for
 from v2.stations.scout import CodebaseInfo
 from v2.stations.spec2 import NOTES_CHARS
 from v2.tasks import Task, save_tasks
@@ -130,6 +131,9 @@ def make_tasks(run: RunV2, spec: str, info: CodebaseInfo) -> list[Task]:
     notes = notes_path.read_text(encoding="utf-8") if notes_path.exists() else info.notes
     system = SYSTEM.format(max_tasks=run.settings.limits.max_tasks)
     prompt = f"Spec:\n{spec}\n\nCodebase notes:\n{notes[:NOTES_CHARS]}\n"
+    standards = guidance_for(info, run.settings)
+    if standards:
+        prompt += f"\n{standards}\n\nPlan tasks that comply with these standards.\n"
     fell_back = False
     reply = run.call("planner", "plan", system, prompt)
     try:
