@@ -1,5 +1,6 @@
 """Spec station (v2): problem statement + codebase notes -> `.factory/02-spec.md`."""
 from v2.runctx2 import RunV2
+from v2.standards import guidance_for
 from v2.stations.scout import CodebaseInfo
 
 NOTES_CHARS = 8000
@@ -29,6 +30,9 @@ def make_spec(run: RunV2, problem: str, info: CodebaseInfo, feedback: str | None
     commands = "\n".join(f"- {name}: {cmd}" for name, cmd in info.commands.items()) or "(none detected)"
     prompt = (f"Problem statement:\n{problem}\n\nCodebase notes:\n{notes[:NOTES_CHARS]}\n\n"
               f"Detected commands:\n{commands}\n")
+    standards = guidance_for(info, run.settings)
+    if standards:
+        prompt += f"\n{standards}\n\nThe spec must respect these standards.\n"
     if feedback:
         spec_path = run.factory_dir / "02-spec.md"
         previous = spec_path.read_text(encoding="utf-8") if spec_path.exists() else ""

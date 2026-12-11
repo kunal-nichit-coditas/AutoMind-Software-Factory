@@ -2,7 +2,8 @@
 
 In order: protected paths are reverted, the change must not be empty, existing tests
 must not be deleted, lint must not get worse, tests must not gain new failures or
-disappear (compared with Scout's baseline), and a code task must add or change a test.
+disappear (compared with Scout's baseline), a code task must add or change a test, and the
+change must not ADD something an applicable project standard forbids (e.g. another login library).
 The result says why it failed, in words the coder can act on in its next attempt.
 """
 from __future__ import annotations
@@ -14,7 +15,8 @@ from pathlib import Path, PurePosixPath
 
 from v2.commands import failing_test_ids, parse_test_counts, run_cmd
 from v2.engine import changed_files
-from v2.repo import exclude_locally, revert_paths, tracked_files
+from v2.repo import exclude_locally, revert_paths, tracked_files, working_change
+from v2.standards import applicable_standards, find_violations
 from v2.runctx2 import RunV2
 from v2.stations.scout import CodebaseInfo
 from v2.tasks import Task
@@ -43,6 +45,8 @@ class GateResult:
     new_failures: list[str] = field(default_factory=list)
     test_touched: bool = False
     protected_touched: list[str] = field(default_factory=list)
+    standards_ok: bool = True
+    standards_violations: list[str] = field(default_factory=list)
     output: str = ""  # what went wrong, written for the coder's next attempt
     summary: str = ""  # one line for the event stream, the review and the PR body
 
@@ -131,10 +135,21 @@ def run_gates(run: RunV2, task: Task, info: CodebaseInfo, base: str) -> GateResu
         problems.append("no test was added or changed: add or update a test for this task "
                         f"({task.test_expectation or 'cover the acceptance criteria'}).")
 
-    result.ok = (result.tests_ok and not lint_blocks and not deleted_tests
+    # --- Gate 7: applicable project standards (only what the change ADDS is checked) ----------------
+    standards = applicable_standards(info, run.settings, run.log)
+    if standards:
+        _, diff = working_change(run.repo, base)
+        found = find_violations(standards, diff)
+        result.standards_violations = [v.message() for v in found]
+        result.standards_ok = not found
+        problems += result.standards_violations
+        for message in result.standards_violations:
+            run.log.emit("decision", text=f"{task.id}: {message}")
+
+    result.ok = (result.tests_ok and not lint_blocks and not deleted_tests and result.standards_ok
                  and (result.test_touched or not test_required))
     result.output = "\n\n".join(problems)
-    return _finish(run, task, result, _notes(result, lint_blocks, test_required, deleted_tests))
+    return _finish(run, task, result, _notes(result, lint_blocks, test_required, deleted_tests, bool(standards)))
 
 
 def check_tests(run: RunV2, info: CodebaseInfo, result: GateResult) -> tuple[bool, str, str]:
@@ -164,10 +179,13 @@ def check_tests(run: RunV2, info: CodebaseInfo, result: GateResult) -> tuple[boo
     return True, "", tests.output
 
 
-def _notes(result: GateResult, lint_blocks: bool, test_required: bool, deleted_tests: list[str]) -> str:
+def _notes(result: GateResult, lint_blocks: bool, test_required: bool, deleted_tests: list[str],
+           standards_checked: bool = False) -> str:
     """A one-line summary for the event stream, the review and the PR body."""
     parts = [f"lint {'ok' if result.lint_ok else ('FAILED' if lint_blocks else 'failing (as at baseline)')}",
              f"tests {'ok' if result.tests_ok else 'FAILED'}"]
+    if standards_checked:
+        parts.append(f"standards {'ok' if result.standards_ok else 'FAILED'}")
     if result.new_failures:
         parts.append(f"new failures: {', '.join(result.new_failures[:5])}")
     if deleted_tests:
@@ -183,5 +201,5 @@ def _finish(run: RunV2, task: Task, result: GateResult, notes: str) -> GateResul
     result.summary = notes
     run.log.emit("gate_result", id=task.id, ok=result.ok, lint_ok=result.lint_ok, tests_ok=result.tests_ok,
                  new_failures=result.new_failures, test_touched=result.test_touched,
-                 protected=result.protected_touched, notes=notes)
+                 protected=result.protected_touched, standards_ok=result.standards_ok, notes=notes)
     return result

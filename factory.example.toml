@@ -57,6 +57,11 @@ poll_url = ""
 merge_final = true
 use_github_prs = true
 
+# Project standards (see standards/README.md); dir is relative to the factory folder.
+[standards]
+dir = "standards"
+enabled = true
+
 [limits]
 max_tasks = 8
 task_attempts = 3

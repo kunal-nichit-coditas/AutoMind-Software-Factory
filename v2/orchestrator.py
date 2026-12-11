@@ -19,6 +19,7 @@ from v2.inbox import ChangeInbox
 from v2.repo import GitHub, commit_paths, default_branch, exclude_locally, git, start_branch
 from v2.runctx2 import RunV2
 from v2.settings import Settings
+from v2.standards import load_standards, mentions_marker, standards_dir
 from v2.stations.accept import AcceptResult, ac_lines, accept
 from v2.stations.change import apply_change
 from v2.stations.deliver import EVENT_LOG, archive_live_log, build_report, deliver
@@ -63,11 +64,12 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
         exclude_locally(run.repo, [EVENT_LOG, *TOOL_CACHES])  # nor are the caches Scout's baseline leaves
 
         # --- Phase 2: Scout reads the codebase and runs the baseline -----------------------------
-        info = scout(run, engine)
+        info = scout(run, engine, problem)
         _notify(reporter)
 
         # --- Phase 3: Spec, asking the human only on a BLOCKER ------------------------------------
         record.spec = _spec_without_blockers(run, problem, info)
+        _standards_from_spec(run, info, record.spec)
         _notify(reporter)
         if blocker_question(record.spec) is not None:
             return deliver(run, "BLOCKED", problem, record.spec, [], None, record.default, github)
@@ -102,6 +104,18 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
 
 
 # ------------------------------------------------------------------ phases in detail
+
+def _standards_from_spec(run: RunV2, info: CodebaseInfo, spec: str) -> None:
+    """A spec that mentions a standard's markers makes that standard applicable too (plan, coder, review see it)."""
+    if not run.settings.standards.enabled or blocker_question(spec) is not None:
+        return
+    loaded = load_standards(standards_dir(run.settings), run.log)
+    added = [i for i in mentions_marker(loaded, spec) if i not in info.standards]
+    if added:
+        info.standards += added
+        run.save("codebase.json", info.to_json())
+        run.log.emit("decision", text=f"the spec mentions project standards → also applying: {', '.join(added)}")
+
 
 def _spec_without_blockers(run: RunV2, problem: str, info: CodebaseInfo) -> str:
     """Write the spec; on `BLOCKER:` ask the human (at most twice), or assume when nobody answers.

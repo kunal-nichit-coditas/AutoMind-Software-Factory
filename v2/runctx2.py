@@ -6,7 +6,19 @@ from events import EventLog
 from factory import HumanAsk
 from files import safe_path
 from llm import MAX_RETRIES, RETRY_WAIT_SECONDS, Ask, RateLimited
+from v2.repo import git
 from v2.settings import Settings
+
+
+def unique_run_id(repo: Path) -> str:
+    """`<YYYYMMDD-HHMMSS>`, with `-2`, `-3`, ... added while its branch or `.factory/runs/` folder already exists."""
+    base = time.strftime("%Y%m%d-%H%M%S")
+    run_id, n = base, 1
+    while (git(["rev-parse", "--verify", "-q", f"refs/heads/automind/run-{run_id}"], repo, check=False)
+           or (repo / ".factory" / "runs" / run_id).exists()):
+        n += 1
+        run_id = f"{base}-{n}"
+    return run_id
 
 
 class RunV2:
@@ -31,7 +43,7 @@ class RunV2:
     def create(cls, repo: Path, settings: Settings, asks: dict[str, Ask], human: HumanAsk | None = None,
                echo: bool = True, run_id: str | None = None) -> "RunV2":
         repo = Path(repo)
-        run_id = run_id or time.strftime("%Y%m%d-%H%M")
+        run_id = run_id or unique_run_id(repo)
         factory_dir = repo / ".factory"
         for sub in ("llm-calls", "inbox", "changes"):
             (factory_dir / sub).mkdir(parents=True, exist_ok=True)

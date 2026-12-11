@@ -15,6 +15,7 @@ from v2.engine import changed_files as engine_changed_files
 from v2.repo import (GitError, GitHub, clean_worktree, commit_all, exclude_locally, git, integrate, revert_paths,
                      start_branch, tracked_files, working_change)
 from v2.runctx2 import RunV2
+from v2.standards import guidance_for
 from v2.stations.gates import GateResult, looks_like_test, run_gates
 from v2.stations.review2 import review_task
 from v2.stations.scout import CodebaseInfo
@@ -28,7 +29,7 @@ CRASH_NOTE = "crashed"  # a failed task's notes start with this when it crashed 
 
 # ------------------------------------------------------------------ what the coder is told
 
-def build_instructions(task: Task, info: CodebaseInfo, attempt_feedback: str) -> str:
+def build_instructions(task: Task, info: CodebaseInfo, attempt_feedback: str, settings=None) -> str:
     """The message for the code engine: the task, its tests, the house style, the rules, past feedback."""
     acs = "\n".join(f"- {ac}" for ac in task.acs) or "- (none listed)"
     if task.no_test:
@@ -51,6 +52,9 @@ def build_instructions(task: Task, info: CodebaseInfo, attempt_feedback: str) ->
         "- Never edit .factory/, CI config (.github/) or lockfiles.\n"
         "- Do not weaken or delete existing tests to make them pass; fix the code instead.",
     ]
+    standards = guidance_for(info, settings) if settings is not None else ""
+    if standards:
+        parts.insert(-1, standards)  # right before the rules
     if attempt_feedback:
         parts.append("## Previous attempt\nThe previous attempt was rejected. Fix these problems:\n\n"
                      + attempt_feedback.strip())
@@ -165,7 +169,7 @@ class _Attempts:
             self.count += 1
             run.log.emit("task_started", id=task.id, title=task.title, attempt=self.count)
 
-            edit = self.engine.edit(run, task, build_instructions(task, self.info, next_feedback))
+            edit = self.engine.edit(run, task, build_instructions(task, self.info, next_feedback, run.settings))
             if not edit.ok:
                 run.log.emit("decision", text=f"{task.id}: code engine failed on attempt {self.count} "
                                               f"({edit.log.strip()[-200:]}) → checking what it left anyway")

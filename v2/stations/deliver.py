@@ -13,6 +13,7 @@ from pathlib import Path
 
 from v2.repo import GitError, GitHub, commit_count, commit_paths, git, integrate
 from v2.runctx2 import RunV2
+from v2.standards import report_section
 from v2.stations.accept import AcceptResult, ac_lines
 from v2.tasks import Task
 
@@ -79,6 +80,8 @@ def build_report(run: RunV2, status: str, problem: str, spec: str, tasks: list[T
         link = (pr.get("url") or pr.get("mode", "")) if pr else ""
         lines.append(f"| {task.id} | {_cell(task.title)} | {task.status} | {_cell(link)} |")
     lines.append("")
+
+    lines += report_section(run)
 
     received = [e for e in events if e["type"] == "change_request_received"]
     applied = {e.get("id"): e.get("summary", "") for e in events if e["type"] == "change_request_applied"}
