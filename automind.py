@@ -1,13 +1,18 @@
 """AutoMind v2 command line: point the factory at an existing repo and a problem, and walk away.
 
     python automind.py run --repo <git URL or path> --problem <file|URL|text> [--fork] [--config factory.toml]
-                           [--ui] [--auto] [--fake]
+                           [--ui [--port 8765] [--no-browser]] [--auto] [--fake]
     python automind.py change-request --repo <path> "also support division"
     python automind.py replay <repo>/.factory [--ui] [--speed 2]
+
+With `--ui` the run starts at once and the live dashboard (`ui/automind.html`) follows it in the
+browser; it stays open after the run until Ctrl+C.
 """
 from __future__ import annotations
 
 import argparse
+import errno
+import json
 import shutil
 import stat
 import sys
@@ -19,12 +24,15 @@ import config
 import events
 from factory import positive_float, terminal_question
 from v2.engine import AiderEngine
-from v2.inbox import submit_to_repo
+from v2.inbox import ChangeInbox, submit_to_repo
 from v2.llm_roles import make_role_ask
+from v2.metrics import metrics
 from v2.orchestrator import run_v2
 from v2.reporter import Reporter
 from v2.repo import GitError, GitHub, current_branch, git, prepare_workspace
+from v2.runctx2 import RunV2
 from v2.settings import Settings, load_settings
+from v2.tasks import Task
 from v2.usage_proxy import UsageProxy
 
 ROOT = Path(__file__).resolve().parent
@@ -73,8 +81,6 @@ def uncommitted_changes(repo: Path) -> bool:
 # ---------------------------------------------------------------- run
 
 def cmd_run(args: argparse.Namespace) -> int:
-    if args.ui:
-        print("The live dashboard arrives in Task 13; running headless for now.")
     if args.fake:
         return run_fake(args)
     if not args.repo or not args.problem:
@@ -107,18 +113,19 @@ def cmd_run(args: argparse.Namespace) -> int:
               "(e.g. git checkout main) so the new run does not build on top of an old one.")
         return 2
 
-    proxy = UsageProxy({role: settings.role(role) for role in ROLES}, events.EventLog(None, echo=False))
-    proxy.start()
-    try:
-        asks = {role: make_role_ask(proxy, role, settings.role(role).model) for role in ROLES}
-        github = GitHub() if settings.git.use_github_prs else None
-        status = run_v2(repo, problem, settings, asks, AiderEngine(settings, proxy), github,
-                        human=None if args.auto else terminal_question, reporter=make_reporter(settings), proxy=proxy,
-                        change_url=args.change_url)
-    finally:
-        proxy.stop()
-    print_outcome(repo, status)
-    return 0 if status == "DONE" else 1
+    def execute(human, on_run_created) -> str:
+        proxy = UsageProxy({role: settings.role(role) for role in ROLES}, events.EventLog(None, echo=False))
+        proxy.start()
+        try:
+            asks = {role: make_role_ask(proxy, role, settings.role(role).model) for role in ROLES}
+            github = GitHub() if settings.git.use_github_prs else None
+            return run_v2(repo, problem, settings, asks, AiderEngine(settings, proxy), github,
+                          human=human, reporter=make_reporter(settings), proxy=proxy,
+                          change_url=args.change_url, on_run_created=on_run_created)
+        finally:
+            proxy.stop()
+
+    return launch(args, repo, problem, settings, execute, terminal_human=terminal_question)
 
 
 def make_reporter(settings: Settings) -> Reporter | None:
@@ -132,8 +139,24 @@ def run_fake(args: argparse.Namespace) -> int:
     asks = {role: _slowed(ask) for role, ask in fake_asks().items()}
     settings = load_settings(Path(args.config)) if args.config and Path(args.config).exists() else Settings()
     settings.git.merge_final = True
-    status = run_v2(repo, read_problem(args.problem) if args.problem else FAKE_PROBLEM, settings, asks,
-                    fake_engine(), github=None, human=None)
+    problem = read_problem(args.problem) if args.problem else FAKE_PROBLEM
+
+    def execute(human, on_run_created) -> str:
+        return run_v2(repo, problem, settings, asks, fake_engine(), github=None, human=human,
+                      on_run_created=on_run_created)
+
+    return launch(args, repo, problem, settings, execute, terminal_human=None)
+
+
+def launch(args: argparse.Namespace, repo: Path, problem: str, settings: Settings, execute,
+           terminal_human) -> int:
+    """Run headless (asking `terminal_human` on a blocker), or with `--ui` in front of the live dashboard.
+
+    `execute(human, on_run_created)` runs the factory and returns its final status.
+    """
+    if args.ui:
+        return run_with_dashboard(args, repo, problem, settings, execute)
+    status = execute(None if args.auto else terminal_human, None)
     print_outcome(repo, status)
     return 0 if status == "DONE" else 1
 
@@ -200,6 +223,99 @@ def _slowed(ask):
     return slowed
 
 
+# ---------------------------------------------------------------- live dashboard
+
+def run_with_dashboard(args: argparse.Namespace, repo: Path, problem: str, settings: Settings, execute) -> int:
+    """Serve the AutoMind page, then run the factory in this thread (so Ctrl+C still reaches it).
+
+    The page shows the run as it happens, takes change requests and answers blocker questions.
+    After the run the page stays up with the final picture until Ctrl+C.
+    """
+    from dashboard import Dashboard
+
+    live: dict = {}  # filled by the run: its change inbox and its final status
+
+    def start_run(_problem: str, dash: Dashboard) -> None:
+        def created(run: RunV2, inbox: ChangeInbox) -> None:
+            live["inbox"] = inbox
+            dash.attach_v2(run)
+
+        human = None if args.auto else (lambda question: ask_on_page(dash, question))
+        live["status"] = execute(human, created)
+
+    dash = Dashboard(start_run, page="automind.html",
+                     inbox_submit=lambda text: live["inbox"].submit(text, "dashboard"),
+                     metrics=lambda: dashboard_metrics(dash, settings))
+    dash.default_request = problem  # shown read-only at the top of the page
+    server = open_dashboard(dash, args)
+    if server is None:
+        return 1
+    try:
+        dash.run_here(problem)  # a crash is printed by the dashboard and leaves no status
+        status = live.get("status", "CRASHED")
+        print_outcome(repo, status)
+        print("The dashboard stays open with the final picture; press Ctrl+C to stop it.", flush=True)
+        wait_for_ctrl_c()
+    finally:
+        server.shutdown()
+    return 0 if status == "DONE" else 1
+
+
+def ask_on_page(dash, question: str) -> str:
+    """A blocker question for the person at the dashboard; waits for the answer typed on the page.
+
+    (The run then records the answer as a `human_input` event.)
+    """
+    dash.log.emit("checkpoint_waiting", kind="question", question=question, file="02-spec.md")
+    return dash.ask_human(question)
+
+
+def dashboard_metrics(dash, settings: Settings) -> dict:
+    """`v2.metrics` for the page: the clock stops at `run_finished`; a replay uses events only."""
+    recorded = dash.events_since(0)["events"]
+    if not recorded:
+        return {}
+    finished = next((e["t"] for e in recorded if e["type"] == "run_finished"), None)
+    tasks = None if dash.replay else read_task_list(dash.run_dir)
+    return metrics(recorded, settings, finished or time.time(), tasks)
+
+
+def read_task_list(factory_dir: Path | None) -> list[Task] | None:
+    """The tasks in `.factory/tasks.json` (pending ones included), or None before the plan exists."""
+    try:
+        return [Task(**item) for item in json.loads((factory_dir / "tasks.json").read_text(encoding="utf-8"))]
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def open_dashboard(dash, args: argparse.Namespace):
+    """Start the web server (and the browser unless `--no-browser`); None when the port is busy."""
+    import webbrowser
+
+    try:
+        server = dash.serve(config.UI_HOST, args.port)
+    except OSError as error:
+        if error.errno == errno.EADDRINUSE or getattr(error, "winerror", None) == 10048:
+            print(f"port {args.port} is busy: close the other dashboard or pick another with --port")
+        else:
+            print(f"could not start the dashboard on {config.UI_HOST}:{args.port}: {error}")
+        return None
+    url = f"http://{config.UI_HOST}:{server.server_address[1]}/"
+    print(f"Dashboard: {url}", flush=True)
+    if not args.no_browser:
+        webbrowser.open(url)
+    return server
+
+
+def wait_for_ctrl_c() -> None:
+    """Keep the process (and so the dashboard) alive until the person presses Ctrl+C."""
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("Stopping the dashboard.")
+
+
 # ---------------------------------------------------------------- change request, replay
 
 def cmd_change_request(args: argparse.Namespace) -> int:
@@ -229,13 +345,46 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
     folder = replay_folder(Path(args.dir))
     if args.ui:
-        print("The live dashboard arrives in Task 13; replaying in the terminal for now.")
+        return replay_with_dashboard(args, folder)
     try:
         status = replay(folder, events.EventLog(None, echo=True), args.speed)
     except FileNotFoundError as error:
         print(error)
         return 1
     print(f"Final status: {status}")
+    return 0 if status == "DONE" else 1
+
+
+def replay_with_dashboard(args: argparse.Namespace, folder: Path) -> int:
+    """Play a recorded run back on the AutoMind page (REPLAY badge; no models, nothing waits for a person)."""
+    from dashboard import Dashboard
+    from replay import replay
+
+    if not (folder / "events.jsonl").is_file():
+        print(f"no events.jsonl in {folder} - is it a run folder?")
+        return 1
+    # Files (spec, tasks, reviews, ...) are read from the repo's .factory/, also for a runs/<id>/ snapshot.
+    factory_dir = folder.parent.parent if folder.parent.name == "runs" else folder
+    settings = load_settings(Path(args.config)) if Path(args.config).is_file() else Settings()
+    result: dict = {}
+
+    def start_run(_request: str, dash: Dashboard) -> None:
+        dash.attach_replay(events.EventLog(None, echo=True), factory_dir)
+        result["status"] = replay(folder, dash.log, args.speed)
+
+    dash = Dashboard(start_run, page="automind.html", metrics=lambda: dashboard_metrics(dash, settings))
+    dash.default_request = ""
+    server = open_dashboard(dash, args)
+    if server is None:
+        return 1
+    try:
+        dash.run_here("replay")
+        status = result.get("status", "")
+        print(f"Final status: {status}")
+        print("The dashboard stays open with the final picture; press Ctrl+C to stop it.", flush=True)
+        wait_for_ctrl_c()
+    finally:
+        server.shutdown()
     return 0 if status == "DONE" else 1
 
 
@@ -253,6 +402,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--fork", action="store_true", help="fork a GitHub repo (gh) instead of cloning it")
     run.add_argument("--config", default="factory.toml", help="settings file (default factory.toml)")
     run.add_argument("--ui", action="store_true", help="show the live dashboard")
+    run.add_argument("--port", type=int, default=config.UI_PORT, help=f"dashboard port (default {config.UI_PORT})")
+    run.add_argument("--no-browser", action="store_true", help="with --ui: do not open a browser window")
     run.add_argument("--auto", action="store_true", help="never ask a human; assume instead")
     run.add_argument("--fake", action="store_true", help="scripted rehearsal on a practice repo (no models)")
     run.add_argument("--change-url", default="", help="an http(s) URL polled for change requests "
@@ -268,6 +419,9 @@ def main(argv: list[str] | None = None) -> int:
     replay_cmd.add_argument("dir", help="a run folder (<repo>/.factory/runs/<id>), <repo>/.factory or the repo")
     replay_cmd.add_argument("--ui", action="store_true", help="replay in the dashboard")
     replay_cmd.add_argument("--speed", type=positive_float, default=1.0, help="replay speed (more than 0)")
+    replay_cmd.add_argument("--port", type=int, default=config.UI_PORT, help=f"dashboard port (default {config.UI_PORT})")
+    replay_cmd.add_argument("--no-browser", action="store_true", help="with --ui: do not open a browser window")
+    replay_cmd.add_argument("--config", default="factory.toml", help="settings file, for model prices (optional)")
     replay_cmd.set_defaults(handler=cmd_replay)
 
     args = parser.parse_args(argv)

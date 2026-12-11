@@ -1,16 +1,18 @@
 """The browser dashboard: a tiny standard-library web server in front of the event log.
 
-The page (`ui/index.html`) polls `/api/events` once a second and redraws everything from
-the events, so it shows the same picture after a refresh. The run itself happens in a
-background thread; when it needs a person, it blocks on `self._answers` until the page
-posts to `/api/checkpoint`.
+The page (`ui/index.html` for v1, `ui/automind.html` for AutoMind v2) polls `/api/events` once a
+second and redraws everything from the events, so it shows the same picture after a refresh. The run
+itself happens in a background thread (or the caller's, see `run_here`); when it needs a person, it
+blocks on `self._answers` until the page posts to `/api/checkpoint`.
 
     GET  /                    the page
     GET  /api/state           {running, replay, approve_spec, default_request}
     GET  /api/events?since=N  {"events": [...], "run": <run number>}   ("run" only once a run exists)
-    GET  /api/file?path=REL   {path, content} from the current run folder (path checked)
+    GET  /api/file?path=REL   {path, content} from the current run folder (v2: `<repo>/.factory/`; path checked)
+    GET  /api/metrics         the run's progress numbers (v2), {} before a run
     POST /api/start           {request}            -> 202, or 409 while a run is in progress
     POST /api/checkpoint      {decision, feedback} -> 200, answers the waiting question
+    POST /api/change-request  {text}               -> 202 {id} (v2), 409 when no run is in progress
 """
 import json
 import queue
@@ -26,16 +28,23 @@ from events import EventLog
 from runctx import Run
 
 DEFAULT_REQUEST = "an expense splitter: enter who paid what, it prints who owes whom"
-INDEX_HTML = Path(__file__).resolve().parent / "ui" / "index.html"
+UI_DIR = Path(__file__).resolve().parent / "ui"
+MAX_CHANGE_REQUEST_CHARS = 8000
+MAX_BODY_BYTES = 64_000  # a POST body; change requests are the largest
 ANSWERS = {"approve_spec": ("approve", "edit", "stop"), "question": ("answered",)}
 
 
 class Dashboard:
     """Shared state between the run thread and the web server threads."""
 
-    def __init__(self, start_run: Callable[[str, "Dashboard"], None], approve_spec: bool = False):
+    def __init__(self, start_run: Callable[[str, "Dashboard"], None], approve_spec: bool = False,
+                 page: str = "index.html", inbox_submit: Callable[[str], str] | None = None,
+                 metrics: Callable[[], dict] | None = None):
         self.start_run = start_run
         self.approve_spec = approve_spec  # tells the page a spec approval will come
+        self.page = UI_DIR / page
+        self.inbox_submit = inbox_submit  # v2: stores a change request, returns its id
+        self.metrics_fn = metrics         # v2: the run's progress numbers
         self.log: EventLog | None = None
         self.run_dir: Path | None = None
         self.running = False
@@ -52,6 +61,11 @@ class Dashboard:
         """Point the dashboard at a freshly created run (passed as `on_run_created`)."""
         with self._lock:
             self.log, self.run_dir = run.log, run.run_dir
+
+    def attach_v2(self, run) -> None:
+        """Point the dashboard at a v2 run (`RunV2`): its log, and files from `<repo>/.factory/`."""
+        with self._lock:
+            self.log, self.run_dir = run.log, run.factory_dir
 
     def attach_replay(self, log: EventLog, run_dir: Path) -> None:
         """Point the dashboard at a recorded run folder (read-only) for replay mode."""
@@ -79,13 +93,25 @@ class Dashboard:
 
     def start(self, request: str) -> bool:
         """Start a run in the background. False if one is already running."""
+        if not self._claim():
+            return False
+        threading.Thread(target=self._run, args=(request,), daemon=True).start()
+        return True
+
+    def run_here(self, request: str) -> bool:
+        """Like `start`, but run in the caller's thread, so Ctrl+C reaches the run (AutoMind's CLI)."""
+        if not self._claim():
+            return False
+        self._run(request)
+        return True
+
+    def _claim(self) -> bool:
         with self._lock:
             if self.running:
                 return False
             self.running = True
             self.run_number += 1
             self.log, self.run_dir = None, None  # the old run disappears until the new one attaches
-        threading.Thread(target=self._run, args=(request,), daemon=True).start()
         return True
 
     def _run(self, request: str) -> None:
@@ -127,6 +153,8 @@ class Dashboard:
             path = files.safe_path(run_dir, rel_path)
         except ValueError as error:
             return 400, {"error": str(error)}
+        if path.name == ".env" or path.suffix == ".env":
+            return 403, {"error": "environment files are never shown"}
         if not path.is_file():
             return 404, {"error": f"not found: {rel_path}"}
         data = path.read_bytes()
@@ -135,6 +163,28 @@ class Dashboard:
         except UnicodeDecodeError:
             content = f"(binary file, {len(data):,} bytes, not shown)"
         return 200, {"path": rel_path, "content": content}
+
+    def change_request(self, text: str) -> tuple[int, dict]:
+        """(HTTP status, body) for a change request typed on the page (v2)."""
+        text = text.strip()
+        if not text:
+            return 400, {"error": "please type a change request"}
+        if len(text) > MAX_CHANGE_REQUEST_CHARS:
+            return 400, {"error": f"a change request may be at most {MAX_CHANGE_REQUEST_CHARS} characters"}
+        with self._lock:
+            live = self.running and self.log is not None and not self.replay
+        if not live or self.inbox_submit is None:
+            return 409, {"error": "no run is in progress to take a change request"}
+        try:
+            return 202, {"id": self.inbox_submit(text)}
+        except OSError as error:
+            return 500, {"error": f"could not store the change request: {error}"}
+
+    def metrics(self) -> dict:
+        """The run's progress numbers (v2); {} before a run is attached."""
+        with self._lock:
+            attached = self.log is not None
+        return self.metrics_fn() if attached and self.metrics_fn else {}
 
     def state(self) -> dict:
         return {"running": self.running, "replay": self.replay,
@@ -182,7 +232,7 @@ class _Handler(BaseHTTPRequestHandler):
         query = parse_qs(url.query)
         dash = self.server.dashboard
         if url.path == "/":
-            self._send(200, INDEX_HTML.read_bytes(), "text/html; charset=utf-8")
+            self._send(200, dash.page.read_bytes(), "text/html; charset=utf-8")
         elif url.path == "/api/state":
             self._json(200, dash.state())
         elif url.path == "/api/events":
@@ -190,19 +240,28 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, dash.events_since(int(since) if since.isdigit() else 0))
         elif url.path == "/api/file":
             self._json(*dash.read_file(query.get("path", [""])[0]))
+        elif url.path == "/api/metrics":
+            self._json(200, dash.metrics())
         else:
             self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:
         dash = self.server.dashboard
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if not 0 <= length <= MAX_BODY_BYTES:
+            self.close_connection = True
+            return self._json(413, {"error": f"send at most {MAX_BODY_BYTES} bytes"})
+        raw = self.rfile.read(length)  # read first, so a refusal below never resets the connection
         if not self._from_this_page(post=True):
             return self._json(403, {"error": "only this machine's dashboard page may call the factory"})
         # Plain forms and text/plain posts from other sites skip the browser's CORS check; JSON does not.
         if self.headers.get_content_type() != "application/json":
             return self._json(415, {"error": "send JSON (Content-Type: application/json)"})
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(length) or b"{}")
+            body = json.loads(raw or b"{}")
         except ValueError:
             return self._json(400, {"error": "body must be JSON"})
         if not isinstance(body, dict):
@@ -217,6 +276,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(202, {"started": True})
         if self.path == "/api/checkpoint":
             return self._json(*dash.answer(str(body.get("decision", "")), str(body.get("feedback", ""))))
+        if self.path == "/api/change-request":
+            return self._json(*dash.change_request(str(body.get("text", ""))))
         return self._json(404, {"error": "not found"})
 
     def _json(self, status: int, body: dict) -> None:

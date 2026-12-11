@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from factory import NO_HUMAN_FEEDBACK, HumanAsk
 from llm import Ask
@@ -48,8 +49,12 @@ class RunRecord:
 
 def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask], engine: CodeEngine,
            github: GitHub | None, human: HumanAsk | None, reporter=None, *, run_id: str | None = None,
-           echo: bool = True, proxy=None, change_url: str = "") -> str:
-    """Run the whole factory on `repo_dir`; returns DONE, PARTIAL, FAILED or BLOCKED (CRASHED re-raises)."""
+           echo: bool = True, proxy=None, change_url: str = "",
+           on_run_created: Callable[[RunV2, ChangeInbox], None] | None = None) -> str:
+    """Run the whole factory on `repo_dir`; returns DONE, PARTIAL, FAILED or BLOCKED (CRASHED re-raises).
+
+    `on_run_created(run, inbox)` lets the dashboard follow the run and post change requests to it.
+    """
     archive_live_log(Path(repo_dir) / ".factory")  # a rerun starts a fresh live event log
     run = RunV2.create(Path(repo_dir), settings, asks, human=human, echo=echo, run_id=run_id)
     if proxy is not None:
@@ -57,6 +62,9 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
     if hasattr(reporter, "attach"):
         reporter.attach(run)  # the reporter reads this run's event log
     record = RunRecord(problem)
+    inbox = ChangeInbox(run, change_url or settings.inbox.poll_url)  # open from the start: CRs may come early
+    if on_run_created is not None:
+        on_run_created(run, inbox)
 
     with _crash_guard(run, record, reporter):
         # --- Phase 1: an integration branch from the default branch; main is never touched -------
@@ -82,7 +90,6 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
         _notify(reporter)
 
         # --- Phase 5: the tasks, one at a time, change requests checked before each ---------------
-        inbox = ChangeInbox(run, change_url or settings.inbox.poll_url)
         _work_through_tasks(run, record, engine, info, github, inbox, reporter)
 
         # --- Phase 6: Accept; failing criteria get one follow-up loop if time allows ---------------
