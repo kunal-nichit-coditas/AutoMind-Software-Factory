@@ -49,6 +49,10 @@ interval_s = 180
 team = "AutoMind"
 auth_header = ""
 
+# Optional: a URL polled for change requests (any new text there becomes a CR).
+[inbox]
+poll_url = ""
+
 [git]
 merge_final = true
 use_github_prs = true

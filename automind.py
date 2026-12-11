@@ -18,9 +18,13 @@ from pathlib import Path
 import config
 import events
 from factory import positive_float, terminal_question
+from v2.engine import AiderEngine
 from v2.inbox import submit_to_repo
-from v2.repo import GitError, git, prepare_workspace
+from v2.llm_roles import make_role_ask
+from v2.orchestrator import run_v2
+from v2.repo import GitError, GitHub, current_branch, git, prepare_workspace
 from v2.settings import Settings, load_settings
+from v2.usage_proxy import UsageProxy
 
 ROOT = Path(__file__).resolve().parent
 WORKSPACES = ROOT / "workspaces"
@@ -68,8 +72,6 @@ def uncommitted_changes(repo: Path) -> bool:
 # ---------------------------------------------------------------- run
 
 def cmd_run(args: argparse.Namespace) -> int:
-    from v2.orchestrator import run_v2
-
     if args.ui:
         print("The live dashboard arrives in Task 13; running headless for now.")
     if args.fake:
@@ -98,38 +100,44 @@ def cmd_run(args: argparse.Namespace) -> int:
     if uncommitted_changes(repo):
         print(f"{repo} has uncommitted changes; commit or stash them first (the factory cleans the working tree).")
         return 2
+    branch = current_branch(repo)
+    if branch.startswith("automind/"):
+        print(f"{repo} is on the factory branch {branch}; check out the default branch first "
+              "(e.g. git checkout main) so the new run does not build on top of an old one.")
+        return 2
 
-    from events import EventLog
-    from v2.engine import AiderEngine
-    from v2.llm_roles import make_role_ask
-    from v2.repo import GitHub
-    from v2.usage_proxy import UsageProxy
-
-    proxy = UsageProxy({role: settings.role(role) for role in ROLES}, EventLog(None, echo=False))
+    proxy = UsageProxy({role: settings.role(role) for role in ROLES}, events.EventLog(None, echo=False))
     proxy.start()
     try:
         asks = {role: make_role_ask(proxy, role, settings.role(role).model) for role in ROLES}
         github = GitHub() if settings.git.use_github_prs else None
         status = run_v2(repo, problem, settings, asks, AiderEngine(settings, proxy), github,
-                        human=None if args.auto else terminal_question, reporter=None, proxy=proxy)
+                        human=None if args.auto else terminal_question, reporter=None, proxy=proxy,
+                        change_url=args.change_url)
     finally:
         proxy.stop()
-    print(f"Final status: {status}  (report: {repo / '.factory' / 'REPORT.md'})")
+    print_outcome(repo, status)
     return 0 if status == "DONE" else 1
 
 
 def run_fake(args: argparse.Namespace) -> int:
     """A scripted rehearsal: a fresh practice repo, a fake model and a fake coder. No keys, no network."""
-    from v2.orchestrator import run_v2
-
     repo = make_practice_repo(WORKSPACES / "fake-practice")
     asks = {role: _slowed(ask) for role, ask in fake_asks().items()}
     settings = load_settings(Path(args.config)) if args.config and Path(args.config).exists() else Settings()
     settings.git.merge_final = True
     status = run_v2(repo, read_problem(args.problem) if args.problem else FAKE_PROBLEM, settings, asks,
                     fake_engine(), github=None, human=None)
-    print(f"Final status: {status}  (report: {repo / '.factory' / 'REPORT.md'})")
+    print_outcome(repo, status)
     return 0 if status == "DONE" else 1
+
+
+def print_outcome(repo: Path, status: str) -> None:
+    """The final status and where to read this run's report (it is committed on the run's branch)."""
+    branches = git(["branch", "--list", "automind/run-*", "--sort=-committerdate", "--format=%(refname:short)"],
+                   repo, check=False).splitlines()
+    where = f"git show {branches[0]}:.factory/REPORT.md" if branches else str(repo / ".factory" / "REPORT.md")
+    print(f"Final status: {status}  (report: {where})")
 
 
 def make_practice_repo(folder: Path) -> Path:
@@ -137,7 +145,10 @@ def make_practice_repo(folder: Path) -> Path:
     from tests.v2.fixtures import make_python_repo
 
     if folder.exists():
-        shutil.rmtree(folder, onexc=_make_writable_and_retry)  # git marks some object files read-only
+        if sys.version_info >= (3, 12):  # git marks some object files read-only
+            shutil.rmtree(folder, onexc=_make_writable_and_retry)
+        else:
+            shutil.rmtree(folder, onerror=_make_writable_and_retry)
     return make_python_repo(folder)
 
 
@@ -191,13 +202,26 @@ def cmd_change_request(args: argparse.Namespace) -> int:
     return 0
 
 
+def replay_folder(path: Path) -> Path:
+    """The folder holding the events to replay: a run folder as given, else the repo's latest run.
+
+    `<repo>` → its live log if there is one, else the newest `.factory/runs/<id>/`.
+    """
+    path = Path(path)
+    if (path / "events.jsonl").is_file():
+        return path
+    factory = path if path.name == ".factory" else path / ".factory"
+    if (factory / "events.jsonl").is_file():
+        return factory
+    runs = sorted((factory / "runs").glob("*/events.jsonl"), key=lambda p: p.stat().st_mtime)
+    return runs[-1].parent if runs else path
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
-    """Replay `<repo>/.factory/events.jsonl` (the folder or the repo may be given) in the terminal."""
+    """Replay a run's events in the terminal (a run folder, `<repo>/.factory` or the repo may be given)."""
     from replay import replay
 
-    folder = Path(args.dir)
-    if not (folder / "events.jsonl").is_file() and (folder / ".factory" / "events.jsonl").is_file():
-        folder = folder / ".factory"
+    folder = replay_folder(Path(args.dir))
     if args.ui:
         print("The live dashboard arrives in Task 13; replaying in the terminal for now.")
     try:
@@ -225,6 +249,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--ui", action="store_true", help="show the live dashboard")
     run.add_argument("--auto", action="store_true", help="never ask a human; assume instead")
     run.add_argument("--fake", action="store_true", help="scripted rehearsal on a practice repo (no models)")
+    run.add_argument("--change-url", default="", help="an http(s) URL polled for change requests "
+                                                      "(default: [inbox] poll_url in the config)")
     run.set_defaults(handler=cmd_run)
 
     change = sub.add_parser("change-request", help="send a change request to a running factory")
@@ -233,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
     change.set_defaults(handler=cmd_change_request)
 
     replay_cmd = sub.add_parser("replay", help="replay a finished run")
-    replay_cmd.add_argument("dir", help="<repo>/.factory (or the repo)")
+    replay_cmd.add_argument("dir", help="a run folder (<repo>/.factory/runs/<id>), <repo>/.factory or the repo")
     replay_cmd.add_argument("--ui", action="store_true", help="replay in the dashboard")
     replay_cmd.add_argument("--speed", type=positive_float, default=1.0, help="replay speed (more than 0)")
     replay_cmd.set_defaults(handler=cmd_replay)

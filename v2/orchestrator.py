@@ -16,16 +16,17 @@ from llm import Ask
 from stations.s1_spec import blocker_question
 from v2.engine import CodeEngine
 from v2.inbox import ChangeInbox
-from v2.repo import GitHub, commit_paths, default_branch, exclude_locally, start_branch
+from v2.repo import GitHub, commit_paths, default_branch, exclude_locally, git, start_branch
 from v2.runctx2 import RunV2
 from v2.settings import Settings
 from v2.stations.accept import AcceptResult, ac_lines, accept
 from v2.stations.change import apply_change
-from v2.stations.deliver import EVENT_LOG, build_report, deliver
+from v2.stations.deliver import EVENT_LOG, archive_live_log, build_report, deliver
+from v2.stations.gates import TOOL_CACHES
 from v2.stations.plan2 import make_tasks
 from v2.stations.scout import CodebaseInfo, scout
 from v2.stations.spec2 import make_spec
-from v2.taskloop import run_task
+from v2.taskloop import CRASH_NOTE, run_task
 from v2.tasks import Task, save_tasks
 
 MAX_QUESTIONS = 2          # blocker questions to the human before giving up
@@ -48,6 +49,7 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
            github: GitHub | None, human: HumanAsk | None, reporter=None, *, run_id: str | None = None,
            echo: bool = True, proxy=None, change_url: str = "") -> str:
     """Run the whole factory on `repo_dir`; returns DONE, PARTIAL, FAILED or BLOCKED (CRASHED re-raises)."""
+    archive_live_log(Path(repo_dir) / ".factory")  # a rerun starts a fresh live event log
     run = RunV2.create(Path(repo_dir), settings, asks, human=human, echo=echo, run_id=run_id)
     if proxy is not None:
         proxy.log = run.log  # every model call's token usage lands in this run's event log
@@ -57,7 +59,8 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
         # --- Phase 1: an integration branch from the default branch; main is never touched -------
         record.default = default_branch(run.repo)
         start_branch(run.repo, run.integration_branch, record.default)
-        exclude_locally(run.repo, [EVENT_LOG])  # the event log is committed once, by Deliver
+        git(["rm", "--cached", "-q", "--ignore-unmatch", EVENT_LOG], run.repo)  # the live log is never tracked
+        exclude_locally(run.repo, [EVENT_LOG, *TOOL_CACHES])  # nor are the caches Scout's baseline leaves
 
         # --- Phase 2: Scout reads the codebase and runs the baseline -----------------------------
         info = scout(run, engine)
@@ -75,7 +78,7 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
         _notify(reporter)
 
         # --- Phase 5: the tasks, one at a time, change requests checked before each ---------------
-        inbox = ChangeInbox(run, change_url)
+        inbox = ChangeInbox(run, change_url or settings.inbox.poll_url)
         _work_through_tasks(run, record, engine, info, github, inbox, reporter)
 
         # --- Phase 6: Accept; failing criteria get one follow-up loop if time allows ---------------
@@ -143,10 +146,8 @@ def _work_through_tasks(run: RunV2, record: RunRecord, engine: CodeEngine, info:
             _skip(run, record.tasks, task, f"depends on {blocker}, which was {_status_of(record.tasks, blocker)}")
             continue
 
-        seen = len(run.log.since(0))
         status = run_task(run, task, engine, info, run.integration_branch, github, tasks=record.tasks)
-        crashed = status == "failed" and any(e["type"] == "decision" and f"{task.id}: crashed" in e.get("text", "")
-                                             for e in run.log.since(seen))
+        crashed = status == "failed" and task.notes.startswith(CRASH_NOTE)
         crashes_in_a_row = crashes_in_a_row + 1 if crashed else 0
         _notify(reporter)
 
@@ -165,7 +166,7 @@ def _follow_up_tasks(run: RunV2, record: RunRecord) -> list[Task]:
     groups = [failed] if len(failed) == 1 else [failed[:len(failed) // 2], failed[len(failed) // 2:]]
     texts = ac_lines(record.spec)
     number = max((int(t.id[1:]) for t in record.tasks if t.id[1:].isdigit()), default=0) + 1
-    readable = sorted({p for t in record.tasks if t.status == "done" for p in t.files_to_edit
+    touched = sorted({p for t in record.tasks if t.status == "done" for p in t.files_to_edit
                        if (run.repo / p).is_file()})
     new = []
     for group in groups[:MAX_FOLLOW_UPS]:
@@ -174,7 +175,7 @@ def _follow_up_tasks(run: RunV2, record: RunRecord) -> list[Task]:
             id=f"T{number:02d}", title=f"Follow-up: meet {', '.join(group)}",
             goal=(f"The acceptance check found these criteria not met yet:\n{criteria}\n\n"
                   f"Reviewer notes: {record.acceptance.notes or '(none)'}\n\nMake them pass."),
-            files_to_edit=[], files_to_read=readable, acs=[texts.get(ac, ac) for ac in group],
+            files_to_edit=touched, files_to_read=[], acs=list(group),
             test_expectation=f"A test that proves {', '.join(group)}."))
         number += 1
     run.log.emit("decision", text=f"acceptance: {', '.join(failed)} not met → follow-up task(s) "
@@ -221,12 +222,13 @@ def _notify(reporter) -> None:
 
 @contextmanager
 def _crash_guard(run: RunV2, record: RunRecord, reporter):
-    """Start/stop the reporter; on an unexpected exception log CRASHED, write REPORT.md, re-raise."""
+    """Start/stop the reporter; on any exception (Ctrl+C too) log CRASHED, write REPORT.md, go back to
+    the default branch when that is safe, and re-raise."""
     if reporter is not None:
         reporter.start()
     try:
         yield
-    except Exception as error:
+    except BaseException as error:
         run.log.emit("decision", text=f"run crashed: {type(error).__name__}: {error}")
         run.log.emit("run_finished", status="CRASHED")
         try:
@@ -234,6 +236,12 @@ def _crash_guard(run: RunV2, record: RunRecord, reporter):
                                                record.acceptance, None))
         except Exception as report_error:  # best effort: never hide the original crash
             run.log.emit("decision", text=f"could not write REPORT.md: {report_error}")
+        try:
+            merging = git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], run.repo, check=False)
+            if record.default and not merging:
+                git(["checkout", record.default], run.repo, check=False)  # may refuse a dirty tree: fine
+        except Exception:  # best effort: never hide the original crash
+            pass
         raise
     finally:
         if reporter is not None:

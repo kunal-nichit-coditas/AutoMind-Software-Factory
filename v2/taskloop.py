@@ -23,6 +23,7 @@ from v2.tasks import Task, save_tasks
 REVIEW_IN_PR_CHARS = 1500
 REWORK_ATTEMPTS = 2  # edit attempts allowed for one review rework round
 EVENT_LOG = ".factory/events.jsonl"
+CRASH_NOTE = "crashed"  # a failed task's notes start with this when it crashed (vs. failing its gates)
 
 
 # ------------------------------------------------------------------ what the coder is told
@@ -92,7 +93,7 @@ def run_task(run: RunV2, task: Task, engine: CodeEngine, info: CodebaseInfo, int
     except TaskFailed as exc:
         return _give_up(run, task, tasks, branch, integration, str(exc))
     except Exception as exc:  # a crash (model down, git error, bug) fails this task, not the run
-        return _give_up(run, task, tasks, branch, integration, f"crashed: {type(exc).__name__}: {exc}")
+        return _give_up(run, task, tasks, branch, integration, f"{CRASH_NOTE}: {type(exc).__name__}: {exc}")
 
     run.log.emit("pr", id=task.id, mode=outcome["mode"], url=outcome["pr_url"], merged=outcome["merged"],
                  sha=outcome["sha"], pr_open=outcome["pr_open"])
@@ -222,6 +223,7 @@ def _give_up(run: RunV2, task: Task, tasks: list[Task] | None, branch: str, inte
     clean_worktree(run.repo)  # like reset --hard + clean -fd, but keeps .factory/ (the run's own record)
     git(["checkout", integration], run.repo)
     git(["branch", "-D", branch], run.repo, check=False)
+    task.notes = reason  # the orchestrator reads it to count crashes in a row
     _set_status(run, task, tasks, "failed")
     run.log.emit("task_finished", id=task.id, status="failed")
     return "failed"

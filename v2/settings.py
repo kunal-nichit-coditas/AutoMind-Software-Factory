@@ -24,6 +24,11 @@ class ReportSettings:
 
 
 @dataclass
+class InboxSettings:
+    poll_url: str = ""  # an http(s) URL polled for change requests (blank: off)
+
+
+@dataclass
 class GitSettings:
     merge_final: bool = True
     use_github_prs: bool = True
@@ -50,6 +55,7 @@ class Settings:
     models: dict[str, ModelRole] = field(default_factory=dict)
     commands: dict[str, str] = field(default_factory=lambda: {"install": "", "test": "", "lint": ""})
     report: ReportSettings = field(default_factory=ReportSettings)
+    inbox: InboxSettings = field(default_factory=InboxSettings)
     git: GitSettings = field(default_factory=GitSettings)
     limits: Limits = field(default_factory=Limits)
     timeouts: Timeouts = field(default_factory=Timeouts)
@@ -80,6 +86,7 @@ def load_settings(path: Path | None) -> Settings:
         models={name: _build(ModelRole, m) for name, m in data.get("models", {}).items()},
         commands=commands,
         report=_build(ReportSettings, data.get("report", {})),
+        inbox=_build(InboxSettings, data.get("inbox", {})),
         git=_build(GitSettings, data.get("git", {})),
         limits=_build(Limits, data.get("limits", {})),
         timeouts=_build(Timeouts, data.get("timeouts", {})),

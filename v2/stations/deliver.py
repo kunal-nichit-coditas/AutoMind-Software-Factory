@@ -5,14 +5,18 @@ requests, human inputs and PR links all come from events, so it matches what the
 """
 from __future__ import annotations
 
+import json
+import os
+import re
 import time
+from pathlib import Path
 
 from v2.repo import GitError, GitHub, commit_count, commit_paths, git, integrate
 from v2.runctx2 import RunV2
 from v2.stations.accept import AcceptResult, ac_lines
 from v2.tasks import Task
 
-EVENT_LOG = ".factory/events.jsonl"
+EVENT_LOG = ".factory/events.jsonl"  # the live log: never tracked
 PR_BODY_CHARS = 60_000  # GitHub refuses bodies over 65 536 characters
 DELIVERS_CODE = ("DONE", "PARTIAL")  # only these statuses bring the work into the default branch
 
@@ -106,15 +110,21 @@ def build_report(run: RunV2, status: str, problem: str, spec: str, tasks: list[T
 
 def deliver(run: RunV2, status: str, problem: str, spec: str, tasks: list[Task],
             acceptance: AcceptResult | None, default: str, github: GitHub | None) -> str:
-    """Write the report, commit `.factory/` (event log included), open the final PR; returns the status."""
+    """Write the report, commit `.factory/` with a snapshot of the event log, open the final PR.
+
+    Always ends on the default branch, so the next run starts from it. Returns the status.
+    """
     run.log.emit("stage", name="deliver")
     commits = commit_count(run.repo, default)
     run.save("REPORT.md", build_report(run, status, problem, spec, tasks, acceptance, commits))
+    run.log.emit("run_finished", status=status)
 
-    # No events may be written between this commit and the final merge: the event log is now
-    # tracked, and a changed tracked file would block the checkout of the default branch.
-    commit_paths(run.repo, [".factory"], "chore(factory): run report", force=[EVENT_LOG])
+    # The live log is never tracked (a rerun appends to it); the run's record is a copy of it.
+    snapshot = f"runs/{run.run_id}/events.jsonl"
+    run.save(snapshot, (run.factory_dir / "events.jsonl").read_text(encoding="utf-8"))
+    commit_paths(run.repo, [".factory"], "chore(factory): run report")
     outcome = _final_pr(run, status, default, github)
+    git(["checkout", default], run.repo, check=False)
 
     if outcome:
         run.log.emit("pr", id="final", mode=outcome.get("mode"), url=outcome.get("pr_url"),
@@ -123,8 +133,32 @@ def deliver(run: RunV2, status: str, problem: str, spec: str, tasks: list[Task],
             run.log.emit("decision", text=f"final PR: {outcome['error']}")
     else:
         run.log.emit("decision", text=f"status {status} → no final PR; the work stays on {run.integration_branch}")
-    run.log.emit("run_finished", status=status)
     return status
+
+
+def archive_live_log(factory_dir: Path) -> None:
+    """Before a new run opens the live log: move a previous run's log to `runs/<its run id>/`.
+
+    If Deliver already committed a snapshot there, the live copy is simply removed.
+    """
+    live = Path(factory_dir) / "events.jsonl"
+    if not live.is_file():
+        return
+    run_id = time.strftime("%Y%m%d-%H%M%S", time.localtime(live.stat().st_mtime))
+    for line in live.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get("type") == "run_started" and event.get("run_id"):
+            run_id = re.sub(r"[^\w.-]", "_", str(event["run_id"]))
+            break
+    target = Path(factory_dir) / "runs" / run_id / "events.jsonl"
+    if target.exists():
+        live.unlink()
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(live, target)
 
 
 def _final_pr(run: RunV2, status: str, default: str, github: GitHub | None) -> dict | None:

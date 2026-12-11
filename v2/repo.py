@@ -112,8 +112,9 @@ def commit_all(repo: Path, message: str, exclude: list[str] | None = None) -> st
 
 
 def commit_paths(repo: Path, paths: list[str], message: str, force: list[str] | None = None) -> str | None:
-    """Commit only `paths` (ignored files stay out), plus `force` paths even when ignored; None if nothing changed."""
-    git(["add", "-A", "--", *paths], repo)
+    """Commit only changes under `paths` (ignored and `.env` files stay out), plus `force` paths even when
+    ignored; None if nothing changed."""
+    _stage(repo, only=paths)
     if force:
         git(["add", "-f", "--", *force], repo)
     if not git(["diff", "--cached", "--name-only"], repo):
@@ -158,15 +159,20 @@ def _pending_paths(repo: Path) -> list[str]:
     return paths
 
 
-def _stage(repo: Path, exclude: list[str] | None = None) -> None:
-    """Stage every change except secrets files and the `exclude` paths (files or folders).
+def _stage(repo: Path, exclude: list[str] | None = None, only: list[str] | None = None) -> None:
+    """Stage every change (or only those under `only`) except secrets files and the `exclude` paths.
 
     Those are never staged at all, so their content never reaches `.git/objects`.
     """
     excluded = [e.rstrip("/") for e in exclude or []]
+    included = [o.rstrip("/") for o in only] if only is not None else None
+
+    def under(path: str, folders: list[str]) -> bool:
+        return any(path == f or path.startswith(f + "/") for f in folders)
 
     def wanted(path: str) -> bool:
-        return not is_env_file(path) and not any(path == e or path.startswith(e + "/") for e in excluded)
+        return (not is_env_file(path) and not under(path, excluded)
+                and (included is None or under(path, included)))
 
     paths = [p for p in _pending_paths(repo) if wanted(p)]
     present = [p for p in paths if (Path(repo) / p).exists()]
