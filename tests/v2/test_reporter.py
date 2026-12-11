@@ -12,7 +12,7 @@ from events import EventLog
 from tools import mock_report_server as mock
 from v2 import reporter as reporter_module
 from v2.metrics import metrics
-from v2.reporter import Reporter, parse_auth_header, report_payload
+from v2.reporter import Reporter, parse_auth_header, redact, report_payload
 from v2.runctx2 import RunV2
 from v2.settings import ModelRole, ReportSettings, Settings
 from v2.tasks import Task
@@ -86,6 +86,13 @@ def make_run(tmp_path, cfg):
     return RunV2.create(tmp_path, cfg, {}, echo=False, run_id="R1")
 
 
+def wait_for(condition, seconds=3.0):
+    deadline = time.time() + seconds
+    while not condition() and time.time() < deadline:
+        time.sleep(0.02)
+    assert condition()
+
+
 def url_of(srv):
     return f"http://127.0.0.1:{srv.server_address[1]}/report"
 
@@ -96,8 +103,9 @@ def test_reporter_posts_to_mock_server(tmp_path, server):
     rep = Reporter(cfg, run)
     rep.attach(run)
     rep.start()
+    wait_for(lambda: len(server.reports) >= 1)
     rep.stop()
-    assert len(server.reports) >= 2  # start + final
+    assert len(server.reports) == 2  # start + final
     payload = server.reports[-1]
     for key in ("team", "run_id", "status", "stage", "tasks", "commits", "tests", "cost_usd", "human_inputs"):
         assert key in payload
@@ -131,6 +139,7 @@ def test_reporter_survives_dead_url(tmp_path):
     run = make_run(tmp_path, cfg)
     rep = Reporter(cfg, run)
     rep.start()
+    wait_for(lambda: any(e["type"] == "report_sent" for e in run.log.since(0)))
     rep.stop()  # must not raise
     sent = [e for e in run.log.since(0) if e["type"] == "report_sent"]
     assert sent and not any(e["ok"] for e in sent) and sent[0]["error"]
@@ -141,6 +150,7 @@ def test_notify_is_debounced(tmp_path, server, monkeypatch):
     cfg = settings(url_of(server))
     rep = Reporter(cfg, make_run(tmp_path, cfg))
     rep.start()
+    wait_for(lambda: len(server.reports) >= 1)
     for _ in range(5):
         rep.notify()
     time.sleep(0.15)
@@ -178,3 +188,92 @@ def test_mock_server_pages(server):
 def test_automind_wires_reporter_only_when_url_set():
     assert automind.make_reporter(settings("")) is None
     assert isinstance(automind.make_reporter(settings("http://x")), Reporter)
+
+
+@pytest.fixture
+def black_hole():
+    """A socket that accepts connections and never answers."""
+    import socket
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(5)
+    held = []
+    stop = threading.Event()
+
+    def accept():
+        sock.settimeout(0.1)
+        while not stop.is_set():
+            try:
+                held.append(sock.accept()[0])
+            except OSError:
+                pass
+
+    threading.Thread(target=accept, daemon=True).start()
+    yield f"http://127.0.0.1:{sock.getsockname()[1]}/r"
+    stop.set()
+    sock.close()
+    for c in held:
+        c.close()
+
+
+def test_hung_server_is_bounded_and_final_report_sent_once(tmp_path, black_hole, monkeypatch):
+    monkeypatch.setattr(reporter_module, "TIMEOUT_S", 1)
+    cfg = settings(black_hole)
+    run = make_run(tmp_path, cfg)
+    rep = Reporter(cfg, run)
+    t0 = time.monotonic()
+    rep.start()
+    assert time.monotonic() - t0 < 0.5  # start() never waits for the network
+    wait_for(lambda: any(e["type"] == "report_sent" for e in run.log.since(0)), 5)
+    t0 = time.monotonic()
+    rep.stop()
+    assert time.monotonic() - t0 < 4
+    sent = [e for e in run.log.since(0) if e["type"] == "report_sent"]
+    assert len(sent) == 2 and not any(e["ok"] for e in sent) and sent[0]["error"] == "timeout"
+
+
+def test_stop_while_a_send_is_in_flight_is_bounded(tmp_path, black_hole, monkeypatch):
+    monkeypatch.setattr(reporter_module, "TIMEOUT_S", 1)
+    cfg = settings(black_hole)
+    rep = Reporter(cfg, make_run(tmp_path, cfg))
+    rep.start()
+    time.sleep(0.2)  # the first send is hanging
+    t0 = time.monotonic()
+    rep.stop()
+    assert time.monotonic() - t0 < 4
+
+
+def test_redirect_is_a_failure_and_auth_is_not_forwarded(tmp_path, server):
+    target = {}
+
+    class Redirect(mock.Handler):
+        def do_POST(self):
+            self.send_response(307)
+            self.send_header("Location", url_of(server))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    srv = mock.make_server("127.0.0.1", 0, None)
+    srv.RequestHandlerClass = Redirect
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cfg = settings(url_of(srv), auth_header="X-Token: abc")
+        run = make_run(tmp_path, cfg)
+        assert Reporter(cfg, run).send() is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    sent = [e for e in run.log.since(0) if e["type"] == "report_sent"][0]
+    assert sent["status_code"] == 307 and not server.reports and not target
+
+
+def test_errors_redact_userinfo_and_query():
+    text = redact("failed http://user:pw@host:9/p?token=abc#f and https://h/x?k=v", "http://user:pw@host:9/p?token=abc")
+    assert "pw" not in text and "token" not in text and "k=v" not in text and "host:9/p" in text
+
+
+def test_metrics_takes_latest_of_gate_result_and_tests_result():
+    events = [ev(0, "tests_result", ok=True, passed=4, failed=0),
+              ev(1, "gate_result", id="T01", ok=True, available=True, passed=6, failed=1),
+              ev(2, "gate_result", id="T02", ok=True, available=False, passed=0, failed=0)]
+    assert metrics(events, settings(), 10.0)["tests"] == {"available": True, "passed": 6, "failed": 1}

@@ -4,9 +4,11 @@ It never raises into the run. Every attempt logs a `report_sent` event and appen
 (without the auth header) to `.factory/reports.jsonl`, which is also evidence for the judges.
 """
 import json
+import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from v2.metrics import metrics
@@ -21,6 +23,30 @@ DEBOUNCE_S = 10  # notify() sends at most this often
 def report_payload(m: dict) -> dict:
     """THE place to adapt to the buildathon's reporting protocol: metrics in, request body out."""
     return m
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is a failure: the auth header must never be forwarded to another place."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def redact_url(url: str) -> str:
+    """The URL without user:password@ and without the query string or fragment."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.netloc.rpartition("@")[2]
+    return urllib.parse.urlunsplit((parts.scheme, host, parts.path, "", ""))
+
+
+def redact(text: str, url: str = "") -> str:
+    """Error text that is safe to log: the configured URL and any other URL lose userinfo and query."""
+    if url:
+        text = text.replace(url, redact_url(url))
+    return re.sub(r"https?://\S+", lambda m: redact_url(m.group(0)), text)
 
 
 def parse_auth_header(text: str) -> tuple[str, str] | None:
@@ -42,7 +68,7 @@ class Reporter:
         self._thread: threading.Thread | None = None
         self._send_lock = threading.Lock()
         self._last_sent = float("-inf")
-        self._warned = False
+        self._send_now = False
 
     def attach(self, run: RunV2) -> None:
         self.run = run
@@ -52,11 +78,11 @@ class Reporter:
         return bool(self.cfg.url)
 
     def start(self) -> None:
-        """Send once now, then keep reporting every `interval_s` from a daemon thread."""
+        """Ask the reporter thread to send now (returns at once), then every `interval_s`."""
         if not self.enabled:
             self.run.log.emit("decision", text="no [report] url configured -> progress is not reported")
             return
-        self.send()
+        self._send_now = True
         self._thread = threading.Thread(target=self._loop, name="reporter", daemon=True)
         self._thread.start()
 
@@ -65,25 +91,32 @@ class Reporter:
         self._wake.set()
 
     def stop(self) -> None:
-        """Send the final report synchronously and end the thread."""
+        """End the thread and send exactly one final report; all of it within about TIMEOUT_S + 2 seconds."""
         if not self.enabled:
             return
+        deadline = time.monotonic() + TIMEOUT_S + 2
         self._stopping = True
         self._wake.set()
         if self._thread is not None:
-            self._thread.join(timeout=TIMEOUT_S + 2)
-        self.send()
+            self._thread.join(timeout=TIMEOUT_S + 1)  # a send in flight is itself capped at TIMEOUT_S
+        remaining = max(deadline - time.monotonic(), 1.0)
+        if self._send_lock.acquire(timeout=remaining):
+            try:
+                self._send(max(deadline - time.monotonic(), 1.0))
+            finally:
+                self._send_lock.release()
 
     def _loop(self) -> None:
         while not self._stopping:
-            woken = self._wake.wait(self.cfg.interval_s)
+            woken = self._wake.wait(0 if self._send_now else self.cfg.interval_s)
             if self._stopping:
                 return
             self._wake.clear()
-            if woken:
+            if woken and not self._send_now:
                 wait = DEBOUNCE_S - (self.clock() - self._last_sent)
                 if wait > 0 and self._sleep_unless_stopping(wait):
                     return
+            self._send_now = False
             self.send()
 
     def _sleep_unless_stopping(self, seconds: float) -> bool:
@@ -94,22 +127,46 @@ class Reporter:
         return self._stopping
 
     def send(self) -> bool:
-        """Build and POST one report; logs `report_sent`, never raises."""
+        """Build and POST one report (at most TIMEOUT_S); logs `report_sent`, never raises."""
         with self._send_lock:
-            self._last_sent = self.clock()
-            ok, status_code, error, payload = False, None, "", None
+            return self._send(TIMEOUT_S)
+
+    def _send(self, timeout: float) -> bool:
+        self._last_sent = self.clock()
+        ok, status_code, error, payload = False, None, "", None
+        try:
+            payload = report_payload(metrics(self.run.log.since(0), self.settings, time.time(), self._tasks()))
+            status_code, error = self._post_bounded(payload, timeout)
+            ok = status_code is not None and 200 <= status_code < 300
+            if ok:
+                error = ""
+        except Exception as e:  # never stop the factory
+            error = redact(f"{type(e).__name__}: {e}", self.cfg.url)
+        self._remember(payload)
+        self.run.log.emit("report_sent", ok=ok, status_code=status_code, error=error)
+        return ok
+
+    def _post_bounded(self, payload: dict, timeout: float) -> tuple[int | None, str]:
+        """POST in a daemon worker and wait at most `timeout` s; a hung worker is abandoned."""
+        result: dict = {}
+
+        def work():
             try:
-                payload = report_payload(metrics(self.run.log.since(0), self.settings, time.time(), self._tasks()))
-                status_code = self._post(payload)
-                ok = 200 <= status_code < 300
-                error = "" if ok else f"HTTP {status_code}"
-            except urllib.error.HTTPError as e:
-                status_code, error = e.code, f"HTTP {e.code}"
-            except Exception as e:  # a dead server must never stop the factory
-                error = f"{type(e).__name__}: {e}"
-            self._remember(payload)
-            self.run.log.emit("report_sent", ok=ok, status_code=status_code, error=error)
-            return ok
+                result["status"] = self._post(payload, timeout)
+            except urllib.error.HTTPError as e:  # includes refused redirects
+                result["status"], result["error"] = e.code, f"HTTP {e.code}"
+            except Exception as e:
+                result["error"] = redact(f"{type(e).__name__}: {e}", self.cfg.url)
+
+        worker = threading.Thread(target=work, name="report-post", daemon=True)
+        worker.start()
+        worker.join(timeout)
+        if worker.is_alive():
+            return None, "timeout"
+        status = result.get("status")
+        if status is not None and not 200 <= status < 300 and "error" not in result:
+            return status, f"HTTP {status}"
+        return status, result.get("error", "")
 
     def _tasks(self):
         try:
@@ -117,13 +174,13 @@ class Reporter:
         except Exception:  # no plan yet
             return None
 
-    def _post(self, payload: dict) -> int:
+    def _post(self, payload: dict, timeout: float) -> int:
         request = urllib.request.Request(self.cfg.url, data=json.dumps(payload).encode("utf-8"), method="POST",
                                          headers={"Content-Type": "application/json"})
         auth = parse_auth_header(self.cfg.auth_header)
         if auth:
             request.add_header(*auth)  # never logged or saved
-        with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
+        with _OPENER.open(request, timeout=timeout) as response:
             return response.status
 
     def _remember(self, payload: dict | None) -> None:

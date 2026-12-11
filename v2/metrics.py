@@ -3,7 +3,7 @@
 Notes on what the events can tell us:
 - `commits` counts merged `pr` events (one per task plus the final merge). The factory's own chore
   commits are not events, so they are not counted.
-- `tests` comes from the latest `tests_result` event (Accept's full test run); `available` is False
+- `tests` comes from the latest `gate_result` (per task) or `tests_result` (Accept) event that has counts; `available` is False
   until one exists.
 - `total` tasks comes from the optional `tasks` list (tasks.json, which includes pending ones);
   without it, only tasks seen in events are counted.
@@ -43,6 +43,8 @@ def metrics(events: list[dict], settings: Settings, now: float, tasks: list[Task
                 current_task = None
         elif kind == "pr" and event.get("merged"):
             prs_merged += 1
+        elif kind == "gate_result" and event.get("available"):
+            tests = {"available": True, "passed": event.get("passed", 0), "failed": event.get("failed", 0)}
         elif kind == "tests_result":
             tests = {"available": True, "passed": event.get("passed", 0), "failed": event.get("failed", 0)}
         elif kind == "human_input":
