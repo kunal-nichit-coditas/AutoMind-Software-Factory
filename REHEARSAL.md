@@ -182,6 +182,7 @@ through on purpose, so it does not trigger a switch.)
 | Date | Model | Wall time | Tokens in/out | Tasks done/failed | CR applied? | Reports sent | Notes |
 |---|---|---|---|---|---|---|---|
 | 2026-12-11 | gemma-4-31b-it (+ gemma-4-26b-a4b-it backup), Gemini API free tier | 48.3 min | ≈ 32.6k / ≈ 6.7k (estimated where Gemma under-reports) | 2 / 0 (T02 needed 2 attempts after a failing test) | yes, CR-1 mid-run as T02 | ~45 to the mock server, all OK | 17 model calls (coder 10, planner 3, reviewer 3, scout 1); 3 provider switches (timeouts → backup → back); status DONE was FALSE, see below |
+| 2026-12-11 (run 2, after fixes) | gemma-4-31b-it (+ gemma-4-26b-a4b-it backup), timeout_s 200, cooldown_s 300 | 20.1 min | ≈ 32.2k / ≈ 7.7k | 3 / 0 (all first attempt) | yes, CR-1 mid-run as T03 | every minute to the mock server, all OK | 17 model calls (coder 9, reviewer 4, planner 3, scout 1); no provider switches; AC1–AC8 all verified met (honest DONE); repo left clean on main; generated functions checked by hand |
 
 What the rehearsal found, and what was fixed afterwards:
 - False DONE: Gemma wrote the acceptance criteria as a plain numbered list without `AC1` labels, so no criteria were
