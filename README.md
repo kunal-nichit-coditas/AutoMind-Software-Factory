@@ -6,6 +6,7 @@ review and merges a PR into an integration branch. A change request can arrive m
 URL and shows a live dashboard. Open-weight models only.
 
 ```
+python automind.py ui                       # Setup & Start page: model, key, reporting, test, repo + problem, Start
 python automind.py run --repo <path|git-url> --problem <file|text|url> [--fork] [--ui] [--auto]
 python automind.py change-request --repo <path> "<what should change>"
 python automind.py replay <repo> --ui

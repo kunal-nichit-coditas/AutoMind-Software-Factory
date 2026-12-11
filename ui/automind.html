@@ -191,6 +191,7 @@
   <span id="pill" class="pill">Starting</span>
   <span id="runid" class="runid"></span>
   <span id="repo" class="repo mono"></span>
+  <a id="setup-link" class="runid" href="/setup" hidden>Setup &amp; Start ↗</a>
   <span id="offline" class="offline" hidden>Lost contact with the factory, retrying…</span>
   <span id="clock" class="clock"></span>
 </header>
@@ -417,6 +418,7 @@ function render() {
 
   // header
   $("replay").hidden = !replay;
+  $("setup-link").hidden = !server.setup || !!server.running;  // `automind.py ui`: start another run
   const pill = $("pill");
   const pillState = s.finished || (s.waiting ? "WAITING" : running ? "RUNNING" : "");
   pill.className = "pill " + pillState;
