@@ -218,6 +218,10 @@ def test_get_setup_reports_a_broken_config_instead_of_failing(site, paths):
     ({"report": {"url": "", "team": "T", "auth_header": "no colon here"}}, "header"),
     ({"report": {"url": "", "team": "T", "auth_header": "X-A: b\nX-B: c"}}, "header"),
     ({"primary": "nope"}, "primary"),
+    ({"primary": model(model="a\u2028b")}, "model"),
+    ({"report": {"url": "", "team": "T", "auth_header": "X-A: b\u2028X-B: c"}}, "header"),
+    ({"report": {"url": "", "team": "T", "auth_header": "X-A: b\x0bX-B: c"}}, "header"),
+    ({"report": {"url": "", "team": "T", "auth_header": "X-A: b\x85X-B: c"}}, "header"),
 ])
 def test_save_validation_refuses_bad_values(site, paths, change, word):
     status, body = post(site[1] + "/api/setup/save", settings_body(**change))
@@ -257,11 +261,15 @@ def test_save_preserves_untouched_sections_and_keeps_a_backup(site, paths):
     assert after["report"]["interval_s"] == 120
     default = after["models"]["default"]
     assert default["provider"] == "primary" and default["edit_format"] == "whole"
-    assert default["price_in_per_m"] == 0.5
+    assert "price_in_per_m" not in default and after["providers"]["primary"]["price_in_per_m"] == 0.5  # moved
     assert default["fallbacks"] == []  # the page's backup replaces the first fallback; none was sent
     assert paths["config"].with_name("factory.toml.bak").read_text(encoding="utf-8") == EXISTING_TOML
+    assert paths["config"].with_name("factory.toml.orig").read_text(encoding="utf-8") == EXISTING_TOML
+    assert post(site[1] + "/api/setup/save", settings_body(primary=model(model="second")))[0] == 200
+    assert paths["config"].with_name("factory.toml.orig").read_text(encoding="utf-8") == EXISTING_TOML  # kept once
+    assert "open-model" in paths["config"].with_name("factory.toml.bak").read_text(encoding="utf-8")
     settings = load_settings(paths["config"])
-    assert settings.role("coder").model == "open-model" and settings.role("reviewer").model == "rev"
+    assert settings.role("coder").model == "second" and settings.role("reviewer").model == "rev"
 
 
 def test_save_keeps_further_fallbacks_after_the_backup(site, paths):
@@ -332,6 +340,33 @@ def test_key_save_replaces_the_line_case_insensitively(site, paths):
     assert [p.name for p in paths["env"].parent.iterdir() if p.name.startswith(".env")] == [".env"]  # no temp left
 
 
+def test_save_moves_inline_prices_to_the_provider(site, paths):
+    paths["config"].write_text('[models.default]\nbase_url = "http://old/v1"\nmodel = "old"\nkey_env = "OLD"\n'
+                               'price_in_per_m = 0.2\nprice_out_per_m = 0.8\ncooldown_s = 120\n', encoding="utf-8")
+    assert post(site[1] + "/api/setup/save", settings_body())[0] == 200
+    after = tomllib.loads(paths["config"].read_text(encoding="utf-8"))
+    assert set(after["models"]["default"]) == {"provider", "fallbacks", "edit_format"}
+    role = load_settings(paths["config"]).role("coder")
+    assert (role.price_in_per_m, role.price_out_per_m, role.cooldown_s) == (0.2, 0.8, 120)
+
+
+def test_get_setup_lists_role_overrides(site, paths):
+    paths["config"].write_text(EXISTING_TOML, encoding="utf-8")
+    assert json.loads(get(site[1] + "/api/setup")[1])["overrides"] == ["reviewer"]
+    assert b"override" in get(site[1] + "/setup")[1]
+
+
+def test_a_utf16_env_file_is_reported_not_a_dropped_connection(site, service, paths):
+    paths["env"].write_text("MY_KEY=abc\n", encoding="utf-16")  # what PowerShell 5.1 `>` writes
+    _saved_config(service, "http://127.0.0.1:9/v1")
+    status, raw = get(site[1] + "/api/setup")
+    view = json.loads(raw)
+    assert status == 200 and "UTF-8" in view["config_error"] and view["providers"][0]["key_present"] is False
+    status, body = post(site[1] + "/api/setup/test", {})
+    assert status == 200 and body["ok"] is False and "UTF-8" in body["error"]
+    assert post(site[1] + "/api/setup/key", {"key_env": "MY_KEY", "value": "v"})[0] == 400
+
+
 def test_key_save_creates_the_env_file(site, paths):
     assert post(site[1] + "/api/setup/key", {"key_env": "MY_KEY", "value": "v"})[0] == 200
     assert paths["env"].read_text(encoding="utf-8") == "MY_KEY=v\n"
@@ -361,6 +396,11 @@ def test_key_save_is_atomic(service, paths, monkeypatch):
     {"key_env": "MY_KEY", "value": "a\rb"},
     {"key_env": "MY_KEY", "value": "x" * 4097},
     {"key_env": "MY_KEY", "value": 123},
+    {"key_env": "MY_KEY", "value": "a\u2028OTHER_KEY=evil"},
+    {"key_env": "MY_KEY", "value": "a\x0bOTHER_KEY=evil"},
+    {"key_env": "MY_KEY", "value": "a\x85OTHER_KEY=evil"},
+    {"key_env": "MY_KEY", "value": "a\x1cOTHER_KEY=evil"},
+    {"key_env": "MY_KEY", "value": "a\x7fb"},
 ])
 def test_key_validation(site, paths, body):
     status, reply = post(site[1] + "/api/setup/key", body)
@@ -678,3 +718,36 @@ def test_a_broken_config_is_refused_readably(tmp_path, capsys):
     toml.write_text("[models.default\n", encoding="utf-8")
     assert automind.main(["run", "--repo", str(tmp_path), "--problem", "x", "--config", str(toml)]) == 2
     assert "could not read" in capsys.readouterr().out
+
+
+def _ui_with_requests(monkeypatch, requests: list) -> list:
+    phases = []
+
+    def next_start(setup):
+        phases.append(setup.status())
+        if requests:
+            return requests.pop(0)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(automind, "next_start_request", next_start)
+    return phases
+
+
+def test_an_unexpected_error_while_starting_keeps_the_page_up(ui_cli, paths, tmp_path, monkeypatch):
+    def broken(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr(automind, "prepare_run", broken)
+    request = setup_ui.StartRequest(repo="r", fork=False, problem="x", auto=True, problem_file=tmp_path / "p.md")
+    phases = _ui_with_requests(monkeypatch, [request])
+    assert automind.main(["ui", "--no-browser", "--config", str(paths["config"])]) == 0
+    assert phases[-1]["phase"] == "failed" and "disk full" in phases[-1]["error"]
+
+
+def test_ctrl_c_while_preparing_the_repo_says_no_run_started(ui_cli, paths, tmp_path, monkeypatch, capsys):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(automind, "prepare_run", interrupted)
+    request = setup_ui.StartRequest(repo="r", fork=False, problem="x", auto=True, problem_file=tmp_path / "p.md")
+    _ui_with_requests(monkeypatch, [request])
+    assert automind.main(["ui", "--no-browser", "--config", str(paths["config"])]) == 130
+    out = capsys.readouterr().out
+    assert "Stopped before the run started." in out and automind.INTERRUPTED not in out

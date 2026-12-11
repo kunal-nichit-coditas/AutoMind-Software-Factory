@@ -8,4 +8,5 @@ factory.toml
 workspaces/
 mock_reports.jsonl
 runs-input/
-factory.toml.bak
+*.toml.bak
+*.toml.orig

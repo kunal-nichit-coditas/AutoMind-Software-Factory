@@ -43,6 +43,8 @@ TEST_REPLY_CHARS = 40
 PRIMARY, BACKUP = "primary", "backup"  # the [providers.*] names the page manages
 # [models.default] fields that the page's provider replaces (inline values would override the provider's).
 PROVIDER_FIELDS = ("base_url", "model", "key_env", "timeout_s", "reasoning_tag", "edit_format")
+# Provider fields the page does not edit: moved from an inline [models.default] (or its old provider) to primary.
+CARRIED_FIELDS = ("price_in_per_m", "price_out_per_m", "cooldown_s")
 
 
 class Invalid(ValueError):
@@ -76,7 +78,15 @@ class SetupService:
     # ------------------------------------------------------------ reading
 
     def key_present(self, name: str) -> bool:
-        return bool(name) and config.get_env(name, self.env_path) is not None
+        return bool(name) and self._key(name) is not None
+
+    def env_error(self) -> str:
+        """Why .env cannot be read (e.g. saved as UTF-16 by PowerShell 5.1), or "" when it is fine."""
+        try:
+            config.read_env_file(self.env_path)
+        except config.EnvFileError as error:
+            return str(error)
+        return ""
 
     def view(self, run_active: bool) -> dict:
         """What the page shows: the settings it manages, without any key value or auth header value."""
@@ -103,8 +113,10 @@ class SetupService:
             "run_active": run_active or self.busy,
             "start": self.status(),
         }
-        if error:
-            view["config_error"] = error
+        problems = [p for p in (error, self.env_error()) if p]
+        if problems:
+            view["config_error"] = " ".join(problems)
+        view["overrides"] = sorted(role for role in settings.models if role != "default")
         return view
 
     def _provider_view(self, provider: ModelRole) -> dict:
@@ -135,6 +147,9 @@ class SetupService:
         except ValueError as error:
             return 400, {"error": f"the settings could not be written: {error}"}
         if self.config_path.is_file():
+            original = self.config_path.with_name(self.config_path.name + ".orig")
+            if not original.exists():  # the hand-written file, kept once (comments included)
+                shutil.copyfile(self.config_path, original)
             shutil.copyfile(self.config_path, self.config_path.with_name(self.config_path.name + ".bak"))
         _atomic_write(self.config_path, text)
         return 200, {"saved": True, "config_path": str(self.config_path)}
@@ -156,7 +171,7 @@ class SetupService:
         if not isinstance(value, str) or not value.strip():
             return 400, {"error": "please paste the key"}
         value = value.strip()
-        if len(value) > MAX_KEY_CHARS or any(c in value for c in "\r\n\x00"):
+        if len(value) > MAX_KEY_CHARS or not _one_line(value):
             return 400, {"error": f"the key must be one line of at most {MAX_KEY_CHARS} characters"}
         try:
             lines = self.env_path.read_text(encoding="utf-8-sig").splitlines() if self.env_path.exists() else []
@@ -183,6 +198,8 @@ class SetupService:
     def test_connection(self) -> tuple[int, dict]:
         """One tiny request for role `coder` through a temporary usage proxy; ok/seconds/reply or an error."""
         result = {"ok": False, "provider": "", "seconds": 0, "reply": "", "error": ""}
+        if self.env_error():
+            return 200, {**result, "error": self.env_error()}
         try:
             settings = load_settings(self.config_path)
             chain = settings.chain("coder", self._key)
@@ -220,7 +237,10 @@ class SetupService:
         return 200, {**result, "error": self._scrub(error, chain)}
 
     def _key(self, name: str) -> str | None:
-        return config.get_env(name, self.env_path)
+        try:
+            return config.get_env(name, self.env_path)
+        except config.EnvFileError:  # reported by env_error(); a key in it cannot be read
+            return None
 
     def _scrub(self, text: str, chain: list[ModelRole]) -> str:
         """An error safe to show: no key values, URLs without userinfo or query strings, one short paragraph."""
@@ -300,9 +320,14 @@ def _text(table: dict, key: str, what: str, required: bool = True) -> str:
     value = value.strip()
     if required and not value:
         raise Invalid(f"{what} is required")
-    if len(value) > MAX_TEXT_CHARS or any(ord(c) < 32 for c in value):
+    if len(value) > MAX_TEXT_CHARS or not _one_line(value):
         raise Invalid(f"{what} must be one line of at most {MAX_TEXT_CHARS} characters")
     return value
+
+
+def _one_line(text: str) -> bool:
+    """No control characters and no line break of any kind (str.splitlines also splits on \\x0b, \\x85, U+2028...)."""
+    return len(text.splitlines()) <= 1 and not any(ord(c) < 32 or c == "\x7f" for c in text)
 
 
 def _http_url(value: str, what: str) -> str:
@@ -347,7 +372,7 @@ def _report_fields(table) -> dict:
         _http_url(url, "report url")
     team = _text(table, "team", "team name", required=False) or "AutoMind"
     header = table.get("auth_header") or ""
-    if not isinstance(header, str) or len(header) > MAX_KEY_CHARS or any(c in header for c in "\r\n\x00"):
+    if not isinstance(header, str) or len(header) > MAX_KEY_CHARS or not _one_line(header.strip()):
         raise Invalid("the auth header must be one line: Header-Name: value")
     header = header.strip()
     if header and parse_auth_header(header) is None:
@@ -360,15 +385,18 @@ def _report_fields(table) -> dict:
 def _apply(data: dict, primary: dict, backup: dict | None, report: dict) -> None:
     """Change only what the page manages: [providers.primary|backup], [models.default] and [report] fields."""
     providers = data.setdefault("providers", {})
-    edit_format = primary["edit_format"]
-    providers[PRIMARY] = _provider_table(providers.get(PRIMARY, {}), primary)
-    if backup:
-        providers[BACKUP] = _provider_table(providers.get(BACKUP, {}), backup)
     models = data.setdefault("models", {})
     old = models.get("default", {})
+    edit_format = primary["edit_format"]
+    # Prices and cooldown follow the model: from the old default's provider, then its inline values.
+    previous = providers.get(old.get("provider"), {}) if old.get("provider") != PRIMARY else {}
+    carried = {k: v for source in (previous, old) for k, v in source.items() if k in CARRIED_FIELDS}
+    providers[PRIMARY] = _provider_table({**providers.get(PRIMARY, {}), **carried}, primary)
+    if backup:
+        providers[BACKUP] = _provider_table(providers.get(BACKUP, {}), backup)
     # The page's backup replaces the first fallback (the one it showed); further fallbacks are kept.
     further = [n for n in old.get("fallbacks", [])[1:] if n not in (PRIMARY, BACKUP)]
-    kept = {k: v for k, v in old.items() if k not in PROVIDER_FIELDS + ("provider", "fallbacks")}
+    kept = {k: v for k, v in old.items() if k not in PROVIDER_FIELDS + CARRIED_FIELDS + ("provider", "fallbacks")}
     models["default"] = {"provider": PRIMARY, "fallbacks": ([BACKUP] if backup else []) + further,
                          "edit_format": edit_format, **kept}
     section = data.setdefault("report", {})

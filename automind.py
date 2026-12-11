@@ -430,11 +430,22 @@ def cmd_ui(args: argparse.Namespace) -> int:
                 return 0 if last in ("", "DONE") else 1
             try:
                 last = start_from_page(dash, setup, request, Path(args.config)) or last
+            except StoppedBeforeRun:
+                print("Stopped before the run started.")
+                return EXIT_INTERRUPTED
             except KeyboardInterrupt:  # the run already wrote its CRASHED report
                 print(INTERRUPTED)
                 return EXIT_INTERRUPTED
+            except Exception as error:  # the page shows it; the page stays up for another Start
+                message = f"the run could not start: {type(error).__name__}: {error}"
+                print(message)
+                setup.finish(error=message)
     finally:
         server.shutdown()
+
+
+class StoppedBeforeRun(KeyboardInterrupt):
+    """Ctrl+C while the page's repo was being prepared: no run existed, so there is no CRASHED report."""
 
 
 def next_start_request(setup):
@@ -455,6 +466,9 @@ def start_from_page(dash, setup, request, config_path: Path) -> str:
         print(error)
         setup.finish(error=str(error))
         return ""
+    except KeyboardInterrupt:
+        setup.finish(error="stopped before the run started")
+        raise StoppedBeforeRun from None
     setup.set_phase("running")
     status = "CRASHED"
     try:

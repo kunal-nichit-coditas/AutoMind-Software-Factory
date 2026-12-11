@@ -76,6 +76,7 @@
 
 <section id="active" class="banner" hidden>A run is in progress. <a href="/live">Open the live dashboard</a>.</section>
 <p id="config-error" class="note error" hidden></p>
+<p id="overrides" class="note error" hidden></p>
 
 <div class="grid">
   <section class="panel">
@@ -221,15 +222,17 @@ function showKeyState(prefix) {
 async function saveKey(prefix) {
   const key_env = $(prefix + "-keyenv").value.trim();
   const value = $(prefix + "-key").value;
-  if (!value.trim()) { setNote(prefix + "-keynote", "Paste the key first.", "error"); return; }
+  if (!value.trim()) { setNote(prefix + "-keynote", "Paste the key first.", "error"); return false; }
   $(prefix + "-savekey").disabled = true;
   try {
     const reply = await postJSON("/api/setup/key", { key_env, value });
     $(prefix + "-key").value = "";  // never kept on the page
     keyPresent[key_env.toLowerCase()] = !!reply.key_present;
     setNote(prefix + "-keynote", "Saved to .env." + (reply.note ? " Note: " + reply.note + "." : ""), "ok");
+    return true;
   } catch (error) {
     setNote(prefix + "-keynote", "Not saved: " + error.message, "error");
+    return false;
   } finally {
     $(prefix + "-savekey").disabled = false;
     showKeyState("primary"); showKeyState("backup"); updateStart();
@@ -256,6 +259,11 @@ function fill(v) {
   $("config-path").textContent = v.config_path;
   $("config-error").hidden = !v.config_error;
   $("config-error").textContent = v.config_error || "";
+  const overrides = v.overrides || [];
+  $("overrides").hidden = overrides.length === 0;
+  $("overrides").textContent = overrides.map((r) => "models." + r).join(", ") +
+    " in the settings file override these model settings for " + (overrides.length === 1 ? "that role" : "those roles") +
+    " (edit or remove " + (overrides.length === 1 ? "it" : "them") + " there).";
   fillProvider("primary", v.providers[0] || {});
   const backups = v.fallbacks || [];
   $("use-backup").checked = backups.length > 0;
@@ -290,9 +298,16 @@ $("save").addEventListener("click", async () => {
   $("save").disabled = true;
   try {
     await postJSON("/api/setup/save", readSettings());
+    // A key typed but not yet saved is saved too (Save key does the same on its own).
+    const prefixes = $("use-backup").checked ? ["primary", "backup"] : ["primary"];
+    let keysOk = true;
+    for (const prefix of prefixes) {
+      if ($(prefix + "-key").value.trim()) keysOk = (await saveKey(prefix)) && keysOk;
+    }
     view = await getJSON("/api/setup");
     fill(view);
-    setNote("save-note", "Saved (the previous file is kept as factory.toml.bak).", "ok");
+    setNote("save-note", "Saved (the previous file is kept as factory.toml.bak)." +
+            (keysOk ? "" : " A key was not saved: see the note under it."), keysOk ? "ok" : "error");
   } catch (error) {
     setNote("save-note", "Not saved: " + error.message, "error");
   } finally {
