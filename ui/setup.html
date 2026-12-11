@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoMind · Setup &amp; Start</title>
+<style>
+  /* One page, no external files, same look as the live dashboard. Nothing smaller than 18px. */
+  :root {
+    --bg: #f3f4f6; --panel: #ffffff; --ink: #17202c; --muted: #586273; --line: #c9ced6; --soft: #e4e7ec;
+    --run: #1d4ed8; --run-bg: #e8f0ff; --pass: #15803d; --pass-bg: #e7f7ed; --fail: #b91c1c; --fail-bg: #fdecec;
+    --you: #b45309; --you-bg: #fff3dd;
+  }
+  * { box-sizing: border-box; }
+  html { font-size: 20px; }
+  body {
+    margin: 0; padding: 20px 32px 40px; background: var(--bg); color: var(--ink);
+    font-family: "Segoe UI", system-ui, -apple-system, Roboto, Helvetica, Arial, sans-serif; line-height: 1.4;
+  }
+  h1, h2, h3, p { margin: 0; }
+  a { color: var(--run); }
+  [hidden] { display: none !important; }
+  header { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+  header h1 { font-size: 34px; letter-spacing: 0.3px; }
+  header .sub { font-size: 24px; color: var(--muted); font-weight: 600; }
+  header .live { margin-left: auto; font-size: 20px; font-weight: 700; }
+  .intro { margin-top: 6px; font-size: 19px; color: var(--muted); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(560px, 1fr)); gap: 20px; margin-top: 18px; }
+  .panel { background: var(--panel); border: 2px solid var(--line); border-radius: 12px; padding: 16px 22px; }
+  .panel h2 { font-size: 26px; margin-bottom: 8px; }
+  .panel h2 .step { display: inline-block; min-width: 38px; height: 38px; margin-right: 8px; border-radius: 999px;
+                    background: var(--run); color: #fff; text-align: center; font-size: 22px; line-height: 38px; }
+  .panel.run { grid-column: 1 / -1; border-color: var(--run); }
+  label.field { display: block; margin-top: 10px; font-size: 19px; font-weight: 600; }
+  label.field .hint { font-weight: 400; color: var(--muted); }
+  input[type=text], input[type=password], input[type=number], select, textarea {
+    display: block; width: 100%; margin-top: 4px; font-size: 20px; padding: 8px 12px;
+    border: 2px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-family: inherit;
+  }
+  textarea { min-height: 200px; resize: vertical; font-family: Consolas, "Cascadia Mono", Menlo, monospace; }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--run); }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .check { display: flex; align-items: center; gap: 10px; margin-top: 12px; font-size: 20px; }
+  .check input { width: 24px; height: 24px; }
+  .actions { display: flex; gap: 14px; margin-top: 14px; align-items: center; flex-wrap: wrap; }
+  button { font: inherit; cursor: pointer; }
+  button:disabled { cursor: default; opacity: 0.55; }
+  .btn { padding: 8px 24px; font-size: 20px; font-weight: 700; border-radius: 10px; border: none; color: #fff; background: var(--run); }
+  .btn.quiet { background: var(--soft); color: var(--ink); }
+  .btn.big { padding: 12px 40px; font-size: 26px; background: var(--pass); }
+  .badge { padding: 2px 12px; border-radius: 999px; font-size: 18px; font-weight: 700; }
+  .badge.ok { background: var(--pass-bg); color: var(--pass); }
+  .badge.no { background: var(--fail-bg); color: var(--fail); }
+  .note { font-size: 18px; color: var(--muted); margin-top: 8px; }
+  .note.ok { color: var(--pass); font-weight: 600; }
+  .note.error { color: var(--fail); font-weight: 600; }
+  .note.busy { color: var(--run); font-weight: 600; }
+  .mono { font-family: Consolas, "Cascadia Mono", Menlo, monospace; }
+  .result { margin-top: 10px; padding: 10px 14px; border-radius: 8px; font-size: 19px; white-space: pre-wrap; word-break: break-word; }
+  .result.ok { background: var(--pass-bg); color: var(--pass); }
+  .result.error { background: var(--fail-bg); color: var(--fail); }
+  .banner { margin-top: 16px; padding: 14px 22px; border-radius: 12px; background: var(--you-bg); border: 3px solid var(--you); font-size: 20px; }
+  fieldset { border: none; padding: 0; margin: 0; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>AutoMind</h1>
+  <span class="sub">Setup &amp; Start</span>
+  <a class="live" href="/live">Live dashboard ↗</a>
+</header>
+<p class="intro">Fill in the model and reporting, <b>Save settings</b>, <b>Test connection</b>, then give the repo and
+  the problem and press <b>Start</b>. Settings go to <span id="config-path" class="mono"></span>; keys go to
+  <span class="mono">.env</span> and are never shown again.</p>
+
+<section id="active" class="banner" hidden>A run is in progress. <a href="/live">Open the live dashboard</a>.</section>
+<p id="config-error" class="note error" hidden></p>
+<p id="overrides" class="note error" hidden></p>
+
+<div class="grid">
+  <section class="panel">
+    <h2><span class="step">1</span>Model</h2>
+    <div id="primary"></div>
+    <label class="check"><input type="checkbox" id="use-backup"> Use a backup provider (if the first one fails or runs out)</label>
+    <fieldset id="backup-box" hidden>
+      <h3 style="margin-top:14px;font-size:22px">Backup provider</h3>
+      <div id="backup"></div>
+    </fieldset>
+    <p id="more-backups" class="note" hidden></p>
+  </section>
+
+  <section class="panel">
+    <h2><span class="step">2</span>Reporting</h2>
+    <label class="field">Central report URL <span class="hint">(blank: no reporting)</span>
+      <input type="text" id="report-url" autocomplete="off" spellcheck="false"></label>
+    <label class="field">Team name
+      <input type="text" id="report-team" autocomplete="off"></label>
+    <label class="field">Auth header <span class="hint">("Header-Name: value", optional)</span>
+      <input type="password" id="report-auth" autocomplete="off" spellcheck="false"
+             placeholder="leave blank to keep the saved one"></label>
+    <p class="note">Auth header: <span id="auth-state" class="badge no">not set</span></p>
+    <label class="check" id="clear-auth-row" hidden><input type="checkbox" id="clear-auth"> Remove the saved auth header</label>
+
+    <h2 style="margin-top:22px"><span class="step">3</span>Save and test</h2>
+    <div class="actions">
+      <button class="btn" id="save" type="button">Save settings</button>
+      <button class="btn quiet" id="test" type="button">Test connection</button>
+    </div>
+    <p id="save-note" class="note"></p>
+    <div id="test-result" class="result" hidden></div>
+  </section>
+
+  <section class="panel run">
+    <h2><span class="step">4</span>Run</h2>
+    <div class="row">
+      <label class="field">Repo <span class="hint">(GitHub URL or local path)</span>
+        <input type="text" id="repo" autocomplete="off" spellcheck="false"
+               placeholder="https://github.com/org/repo or workspaces/name"></label>
+      <div>
+        <label class="check"><input type="checkbox" id="fork"> Fork on GitHub (instead of cloning)</label>
+        <label class="check"><input type="checkbox" id="auto" checked> Hands-off: assume instead of asking</label>
+      </div>
+    </div>
+    <label class="field">Problem statement
+      <textarea id="problem" spellcheck="false" placeholder="Paste the problem statement here"></textarea></label>
+    <div class="actions">
+      <label class="field" style="margin:0">Load from file: <input type="file" id="problem-file" accept=".md,.txt,text/*"></label>
+      <span id="problem-count" class="note"></span>
+    </div>
+    <div class="actions">
+      <button class="btn big" id="start" type="button" disabled>Start</button>
+      <span id="start-why" class="note"></span>
+    </div>
+    <p id="start-note" class="note"></p>
+  </section>
+</div>
+
+<script>
+"use strict";
+const MAX_PROBLEM = 60000;
+const $ = (id) => document.getElementById(id);
+let view = null;          // last GET /api/setup
+let savedForm = null;     // the form as last saved (or loaded): Start needs it unchanged
+let starting = false;
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  Object.assign(node, props);
+  for (const child of children) node.append(child);  // strings become text, never HTML
+  return node;
+}
+
+function setNote(id, text, kind = "") {
+  $(id).textContent = text;
+  $(id).className = "note" + (kind ? " " + kind : "");
+}
+
+/* ------------------------------------------------------------ the model form (primary and backup) */
+
+function providerForm(prefix) {
+  const field = (label, hint, input) => el("label", { className: "field" }, label, hint ? el("span", { className: "hint" }, " " + hint) : "", input);
+  const text = (id, placeholder) => el("input", { type: "text", id: prefix + id, placeholder, autocomplete: "off", spellcheck: false });
+  const select = (id, options) => {
+    const node = el("select", { id: prefix + id });
+    for (const [value, label] of options) node.append(el("option", { value }, label));
+    return node;
+  };
+  const box = $(prefix);
+  box.replaceChildren(
+    field("Base URL", "(OpenAI-compatible, e.g. …/v1)", text("-base", "https://api.example.com/v1")),
+    field("Model name", "", text("-model", "model id")),
+    el("div", { className: "row" },
+      field("Timeout (s)", "(30–3600)", el("input", { type: "number", id: prefix + "-timeout", min: 30, max: 3600, step: 1 })),
+      field("Edit format", "", select("-format", [["whole", "whole (safer)"], ["diff", "diff"]]))),
+    field("Reasoning tag", "(models that write their thinking inline)", select("-reason", [["", "none"], ["think", "<think>"], ["thought", "<thought>"]])),
+    el("div", { className: "row" },
+      field("Key variable name", "", text("-keyenv", "OPENWEIGHT_API_KEY")),
+      field("API key", "", el("input", { type: "password", id: prefix + "-key", autocomplete: "off", placeholder: "paste to set or replace" }))),
+    el("div", { className: "actions" },
+      el("button", { className: "btn quiet", type: "button", id: prefix + "-savekey" }, "Save key"),
+      el("span", {}, "Key: "), el("span", { id: prefix + "-keystate", className: "badge no" }, "not set")),
+    el("p", { id: prefix + "-keynote", className: "note" }));
+  $(prefix + "-savekey").addEventListener("click", () => saveKey(prefix));
+  $(prefix + "-keyenv").addEventListener("input", () => { showKeyState(prefix); updateStart(); });
+  for (const input of box.querySelectorAll("input, select")) input.addEventListener("input", updateStart);
+}
+
+function fillProvider(prefix, p) {
+  $(prefix + "-base").value = p.base_url || "";
+  $(prefix + "-model").value = p.model || "";
+  $(prefix + "-timeout").value = p.timeout_s || 200;
+  $(prefix + "-format").value = p.edit_format === "diff" ? "diff" : "whole";
+  $(prefix + "-reason").value = ["think", "thought"].includes(p.reasoning_tag) ? p.reasoning_tag : "";
+  $(prefix + "-keyenv").value = p.key_env || "OPENWEIGHT_API_KEY";
+}
+
+function readProvider(prefix) {
+  return {
+    base_url: $(prefix + "-base").value.trim(), model: $(prefix + "-model").value.trim(),
+    key_env: $(prefix + "-keyenv").value.trim(), timeout_s: Number($(prefix + "-timeout").value || 200),
+    reasoning_tag: $(prefix + "-reason").value, edit_format: $(prefix + "-format").value,
+  };
+}
+
+const keyPresent = {};  // key variable name (lower case) -> set? (from the server)
+
+function rememberKeys() {
+  for (const p of [...(view.providers || []), ...(view.fallbacks || [])]) {
+    if (p.key_env) keyPresent[p.key_env.toLowerCase()] = !!p.key_present;
+  }
+}
+
+function showKeyState(prefix) {
+  const name = $(prefix + "-keyenv").value.trim().toLowerCase();
+  const set = !!keyPresent[name];
+  const badge = $(prefix + "-keystate");
+  badge.textContent = set ? "key set ✓" : "not set";
+  badge.className = "badge " + (set ? "ok" : "no");
+}
+
+async function saveKey(prefix) {
+  const key_env = $(prefix + "-keyenv").value.trim();
+  const value = $(prefix + "-key").value;
+  if (!value.trim()) { setNote(prefix + "-keynote", "Paste the key first.", "error"); return false; }
+  $(prefix + "-savekey").disabled = true;
+  try {
+    const reply = await postJSON("/api/setup/key", { key_env, value });
+    $(prefix + "-key").value = "";  // never kept on the page
+    keyPresent[key_env.toLowerCase()] = !!reply.key_present;
+    setNote(prefix + "-keynote", "Saved to .env." + (reply.note ? " Note: " + reply.note + "." : ""), "ok");
+    return true;
+  } catch (error) {
+    setNote(prefix + "-keynote", "Not saved: " + error.message, "error");
+    return false;
+  } finally {
+    $(prefix + "-savekey").disabled = false;
+    showKeyState("primary"); showKeyState("backup"); updateStart();
+  }
+}
+
+/* ------------------------------------------------------------ settings */
+
+function readSettings() {
+  return {
+    primary: readProvider("primary"),
+    backup: $("use-backup").checked ? readProvider("backup") : null,
+    report: { url: $("report-url").value.trim(), team: $("report-team").value.trim(),
+              auth_header: $("report-auth").value, clear_auth_header: $("clear-auth").checked },
+  };
+}
+
+function formKey() {  // what must be saved before Start (the auth header field is write-only, so left out)
+  const s = readSettings();
+  return JSON.stringify([s.primary, s.backup, s.report.url, s.report.team]);
+}
+
+function fill(v) {
+  $("config-path").textContent = v.config_path;
+  $("config-error").hidden = !v.config_error;
+  $("config-error").textContent = v.config_error || "";
+  const overrides = v.overrides || [];
+  $("overrides").hidden = overrides.length === 0;
+  $("overrides").textContent = overrides.map((r) => "models." + r).join(", ") +
+    " in the settings file override these model settings for " + (overrides.length === 1 ? "that role" : "those roles") +
+    " (edit or remove " + (overrides.length === 1 ? "it" : "them") + " there).";
+  fillProvider("primary", v.providers[0] || {});
+  const backups = v.fallbacks || [];
+  $("use-backup").checked = backups.length > 0;
+  $("backup-box").hidden = backups.length === 0;
+  fillProvider("backup", backups[0] || { timeout_s: 200 });
+  const more = backups.slice(1).map((b) => b.name);
+  $("more-backups").hidden = more.length === 0;
+  $("more-backups").textContent = "Further backups from the settings file are kept after this one: " + more.join(", ");
+  $("report-url").value = v.report.url || "";
+  $("report-team").value = v.report.team || "";
+  $("report-auth").value = "";
+  $("clear-auth").checked = false;
+  $("auth-state").textContent = v.report.auth_header_set ? "set ✓" : "not set";
+  $("auth-state").className = "badge " + (v.report.auth_header_set ? "ok" : "no");
+  $("clear-auth-row").hidden = !v.report.auth_header_set;
+  rememberKeys();
+  showKeyState("primary"); showKeyState("backup");
+  savedForm = v.config_exists && !v.config_error ? formKey() : null;
+}
+
+async function load() {
+  view = await getJSON("/api/setup");
+  fill(view);
+  showActive(view);
+  updateStart();
+}
+
+$("use-backup").addEventListener("change", () => { $("backup-box").hidden = !$("use-backup").checked; updateStart(); });
+for (const id of ["report-url", "report-team"]) $(id).addEventListener("input", updateStart);
+
+$("save").addEventListener("click", async () => {
+  $("save").disabled = true;
+  try {
+    await postJSON("/api/setup/save", readSettings());
+    // A key typed but not yet saved is saved too (Save key does the same on its own).
+    const prefixes = $("use-backup").checked ? ["primary", "backup"] : ["primary"];
+    let keysOk = true;
+    for (const prefix of prefixes) {
+      if ($(prefix + "-key").value.trim()) keysOk = (await saveKey(prefix)) && keysOk;
+    }
+    view = await getJSON("/api/setup");
+    fill(view);
+    setNote("save-note", "Saved (the previous file is kept as factory.toml.bak)." +
+            (keysOk ? "" : " A key was not saved: see the note under it."), keysOk ? "ok" : "error");
+  } catch (error) {
+    setNote("save-note", "Not saved: " + error.message, "error");
+  } finally {
+    $("save").disabled = false;
+    updateStart();
+  }
+});
+
+$("test").addEventListener("click", async () => {
+  const box = $("test-result");
+  if (savedForm === null || savedForm !== formKey()) {
+    box.hidden = false; box.className = "result error";
+    box.textContent = "Save the settings first: the test uses the saved file.";
+    return;
+  }
+  $("test").disabled = true;
+  box.hidden = false; box.className = "result"; box.textContent = "Asking the model… (up to 2 minutes)";
+  try {
+    const r = await postJSON("/api/setup/test", {});
+    box.className = "result " + (r.ok ? "ok" : "error");
+    box.textContent = r.ok
+      ? `OK: ${r.provider} answered in ${r.seconds} s: "${r.reply}"`
+      : `Failed${r.provider ? " (" + r.provider + ")" : ""} after ${r.seconds} s: ${r.error}`;
+  } catch (error) {
+    box.className = "result error"; box.textContent = "Test failed: " + error.message;
+  } finally {
+    $("test").disabled = false;
+  }
+});
+
+/* ------------------------------------------------------------ run */
+
+$("problem-file").addEventListener("change", () => {
+  const file = $("problem-file").files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => { $("problem").value = String(reader.result); updateStart(); };
+  reader.onerror = () => setNote("start-note", "Could not read that file.", "error");
+  reader.readAsText(file);
+});
+for (const id of ["repo", "problem"]) $(id).addEventListener("input", updateStart);
+
+function whyNotStart() {
+  if (starting || (view && view.run_active)) return "A run is in progress.";
+  if (savedForm === null || savedForm !== formKey()) return "Save the settings first.";
+  if (!keyPresent[$("primary-keyenv").value.trim().toLowerCase()]) return "Save the API key first.";
+  if (!$("repo").value.trim()) return "Give the repo.";
+  const problem = $("problem").value.trim();
+  if (!problem) return "Give the problem statement.";
+  if (problem.length > MAX_PROBLEM) return `The problem statement is longer than ${MAX_PROBLEM.toLocaleString()} characters.`;
+  return "";
+}
+
+function updateStart() {
+  const why = whyNotStart();
+  $("start").disabled = why !== "";
+  $("start-why").textContent = why;
+  const n = $("problem").value.trim().length;
+  $("problem-count").textContent = n ? `${n.toLocaleString()} characters` : "";
+}
+
+function showActive(v) {
+  $("active").hidden = !(v.run_active && v.start && v.start.phase === "running");
+}
+
+$("start").addEventListener("click", async () => {
+  if (whyNotStart()) return;
+  starting = true; updateStart();
+  setNote("start-note", "Starting…", "busy");
+  try {
+    await postJSON("/api/setup/start", { repo: $("repo").value.trim(), fork: $("fork").checked,
+                                         problem: $("problem").value, auto: $("auto").checked });
+    followStart();
+  } catch (error) {
+    starting = false; updateStart();
+    setNote("start-note", "Not started: " + error.message, "error");
+  }
+});
+
+async function followStart() {  // the main thread prepares the repo, then the live dashboard takes over
+  try {
+    view = await getJSON("/api/setup");
+    const s = view.start || {};
+    if (s.phase === "running" || s.phase === "finished") { location.href = "/live"; return; }
+    if (s.phase === "failed") {
+      starting = false; updateStart();
+      setNote("start-note", "Not started: " + s.error, "error");
+      return;
+    }
+    setNote("start-note", "Preparing the repo (cloning can take a minute)…", "busy");
+  } catch {
+    setNote("start-note", "Lost contact with the factory, retrying…", "error");
+  }
+  setTimeout(followStart, 1000);
+}
+
+/* ------------------------------------------------------------ talking to the server */
+
+async function getJSON(url) {
+  const response = await fetch(url, { cache: "no-store" });
+  if (!response.ok) throw new Error("error " + response.status);
+  return response.json();
+}
+
+async function postJSON(url, body) {
+  const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "error " + response.status);
+  return data;
+}
+
+providerForm("primary");
+providerForm("backup");
+load().catch(() => setNote("save-note", "Could not reach the factory: is `python automind.py ui` running?", "error"));
+setInterval(async () => {  // keep the "run in progress" banner honest when the page stays open
+  if (starting) return;
+  try { view = { ...view, ...(await getJSON("/api/setup")) }; showActive(view); updateStart(); } catch { /* next time */ }
+}, 5000);
+</script>
+</body>
+</html>

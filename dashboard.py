@@ -5,7 +5,8 @@ second and redraws everything from the events, so it shows the same picture afte
 itself happens in a background thread (or the caller's, see `run_here`); when it needs a person, it
 blocks on `self._answers` until the page posts to `/api/checkpoint`.
 
-    GET  /                    the page
+    GET  /                    the page (with a setup page: the setup page until a run is attached)
+    GET  /setup, /live        the setup page / the live page (`automind.py ui`)
     GET  /api/state           {running, replay, approve_spec, default_request}
     GET  /api/events?since=N  {"events": [...], "run": <run number>}   ("run" only once a run exists)
     GET  /api/file?path=REL   {path, content} from the current run folder (v2: `<repo>/.factory/`; path checked)
@@ -13,6 +14,11 @@ blocks on `self._answers` until the page posts to `/api/checkpoint`.
     POST /api/start           {request}            -> 202, or 409 while a run is in progress
     POST /api/checkpoint      {decision, feedback} -> 200, answers the waiting question
     POST /api/change-request  {text}               -> 202 {id} (v2), 409 when no run is in progress
+
+With a setup page (`automind.py ui`, see `v2/setup_ui.py`):
+    GET  /api/setup           the settings the page manages (never a key or the auth header)
+    POST /api/setup/save      write factory.toml       POST /api/setup/key   write one key into .env
+    POST /api/setup/test      one tiny model request   POST /api/setup/start queue a run for the main thread
 """
 import json
 import queue
@@ -31,6 +37,7 @@ DEFAULT_REQUEST = "an expense splitter: enter who paid what, it prints who owes 
 UI_DIR = Path(__file__).resolve().parent / "ui"
 MAX_CHANGE_REQUEST_CHARS = 8000
 MAX_BODY_BYTES = 64_000  # a POST body; change requests are the largest
+MAX_SETUP_BODY_BYTES = 256_000  # /api/setup/*: a problem statement may be long
 ANSWER_TIMEOUT_S = 600  # a blocker question nobody answers within 10 min: the run assumes and goes on
 ANSWERS = {"approve_spec": ("approve", "edit", "stop"), "question": ("answered",)}
 
@@ -46,12 +53,14 @@ class Dashboard:
 
     def __init__(self, start_run: Callable[[str, "Dashboard"], None], approve_spec: bool = False,
                  page: str = "index.html", inbox_submit: Callable[[str], str] | None = None,
-                 metrics: Callable[[], dict] | None = None):
+                 metrics: Callable[[], dict] | None = None, setup=None):
         self.start_run = start_run
         self.approve_spec = approve_spec  # tells the page a spec approval will come
         self.page = UI_DIR / page
         self.inbox_submit = inbox_submit  # v2: stores a change request, returns its id
         self.metrics_fn = metrics         # v2: the run's progress numbers
+        self.setup = setup                # `automind.py ui`: a v2.setup_ui.SetupService
+        self.setup_page = UI_DIR / "setup.html"
         self.log: EventLog | None = None
         self.run_dir: Path | None = None
         self.running = False
@@ -204,8 +213,26 @@ class Dashboard:
         return self.metrics_fn() if attached and self.metrics_fn else {}
 
     def state(self) -> dict:
-        return {"running": self.running, "replay": self.replay,
-                "approve_spec": self.approve_spec, "default_request": self.default_request}
+        return {"running": self.running, "replay": self.replay, "approve_spec": self.approve_spec,
+                "default_request": self.default_request, "setup": self.setup is not None}
+
+    def root_page(self) -> Path:
+        """`/`: the setup page until a run is attached (when there is one), then the live page."""
+        with self._lock:
+            attached = self.log is not None or self.running
+        return self.setup_page if self.setup is not None and not attached else self.page
+
+    def setup_post(self, path: str, body: dict) -> tuple[int, dict]:
+        """(HTTP status, body) for POST /api/setup/<action>."""
+        if path == "/api/setup/save":
+            return self.setup.save(body)
+        if path == "/api/setup/key":
+            return self.setup.save_key(body)
+        if path == "/api/setup/test":
+            return self.setup.test_connection()
+        if path == "/api/setup/start":
+            return self.setup.request_start(body, run_active=self.running)
+        return 404, {"error": "not found"}
 
     def serve(self, host: str, port: int) -> ThreadingHTTPServer:
         """Start the web server in a daemon thread and return it. Port 0 picks a free port."""
@@ -249,7 +276,13 @@ class _Handler(BaseHTTPRequestHandler):
         query = parse_qs(url.query)
         dash = self.server.dashboard
         if url.path == "/":
+            self._send(200, dash.root_page().read_bytes(), "text/html; charset=utf-8")
+        elif url.path == "/live":
             self._send(200, dash.page.read_bytes(), "text/html; charset=utf-8")
+        elif url.path == "/setup" and dash.setup is not None:
+            self._send(200, dash.setup_page.read_bytes(), "text/html; charset=utf-8")
+        elif url.path == "/api/setup" and dash.setup is not None:
+            self._json(200, dash.setup.view(run_active=dash.running))
         elif url.path == "/api/state":
             self._json(200, dash.state())
         elif url.path == "/api/events":
@@ -268,9 +301,10 @@ class _Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
-        if not 0 <= length <= MAX_BODY_BYTES:
+        limit = MAX_SETUP_BODY_BYTES if self.path.startswith("/api/setup/") else MAX_BODY_BYTES
+        if not 0 <= length <= limit:
             self.close_connection = True
-            return self._json(413, {"error": f"send at most {MAX_BODY_BYTES} bytes"})
+            return self._json(413, {"error": f"send at most {limit} bytes"})
         raw = self.rfile.read(length)  # read first, so a refusal below never resets the connection
         if not self._from_this_page(post=True):
             return self._json(403, {"error": "only this machine's dashboard page may call the factory"})
@@ -295,6 +329,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(*dash.answer(str(body.get("decision", "")), str(body.get("feedback", ""))))
         if self.path == "/api/change-request":
             return self._json(*dash.change_request(str(body.get("text", ""))))
+        if self.path.startswith("/api/setup/") and dash.setup is not None:
+            return self._json(*dash.setup_post(self.path, body))
         return self._json(404, {"error": "not found"})
 
     def _json(self, status: int, body: dict) -> None:

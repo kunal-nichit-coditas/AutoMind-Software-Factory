@@ -1,12 +1,15 @@
 """AutoMind v2 command line: point the factory at an existing repo and a problem, and walk away.
 
+    python automind.py ui [--config factory.toml] [--port 8765] [--no-browser]
     python automind.py run --repo <git URL or path> --problem <file|URL|text> [--fork] [--config factory.toml]
                            [--ui [--port 8765] [--no-browser]] [--auto] [--fake]
     python automind.py change-request --repo <path> "also support division"
     python automind.py replay <repo>/.factory [--ui] [--speed 2]
 
 With `--ui` the run starts at once and the live dashboard (`ui/automind.html`) follows it in the
-browser; it stays open after the run until Ctrl+C.
+browser; it stays open after the run until Ctrl+C. `ui` opens the Setup & Start page (`ui/setup.html`)
+instead: model, key and reporting settings, a connection test, then repo + problem and Start; the run
+itself is the same as `run --ui` (see `prepare_run`).
 """
 from __future__ import annotations
 
@@ -18,7 +21,9 @@ import stat
 import sys
 import time
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import config
 import events
@@ -75,6 +80,14 @@ def missing_model_config(settings: Settings, config_path: Path) -> str | None:
     return None
 
 
+def looks_like_a_missing_folder(repo: str) -> bool:
+    """An absolute or ./-relative path that does not exist (a URL or `owner/name` is left to git)."""
+    if "://" in repo or repo.startswith("git@"):
+        return False
+    path = Path(repo)
+    return (path.is_absolute() or repo.startswith((".", "~"))) and not path.expanduser().is_dir()
+
+
 def uncommitted_changes(repo: Path) -> bool:
     """True when the repo has work a task's clean-up would throw away (the factory's own folder aside)."""
     return git(["status", "--porcelain", "--", ".", ":(exclude).factory"], repo, check=False) != ""
@@ -88,32 +101,61 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not args.repo or not args.problem:
         print("run needs --repo and --problem (or --fake for a scripted practice run)")
         return 2
+    try:
+        prepared = prepare_run(Path(args.config), args.repo, args.fork, lambda: read_problem(args.problem),
+                               args.change_url)
+    except RunRefused as error:
+        print(error)
+        return 2
+    return launch(args, prepared.repo, prepared.problem, prepared.settings, prepared.execute,
+                  terminal_human=terminal_question)
 
-    config_path = Path(args.config)
-    settings = load_settings(config_path)
+
+class RunRefused(Exception):
+    """A real run that cannot start; the message says why (printed by the CLI, shown by the setup page)."""
+
+
+@dataclass
+class PreparedRun:
+    repo: Path
+    problem: str
+    settings: Settings
+    execute: Callable  # execute(human, on_run_created) -> final status
+
+
+def prepare_run(config_path: Path, repo_arg: str, fork: bool, get_problem: Callable[[], str],
+                change_url: str = "") -> PreparedRun:
+    """Everything a real run needs before it starts, shared by `run` and the setup page's Start.
+
+    Checks the model settings (before the repo is touched), reads the problem, prepares the repo (clone or
+    fork) and refuses a dirty working tree or a factory branch. Raises RunRefused with a readable reason.
+    """
+    try:
+        settings = load_settings(config_path)
+    except (OSError, ValueError) as error:  # tomllib.TOMLDecodeError is a ValueError
+        raise RunRefused(f"could not read {config_path}: {error}") from None
     problem_message = missing_model_config(settings, config_path)
-    if problem_message:  # checked before the repo is touched
-        print(problem_message)
-        return 2
+    if problem_message:
+        raise RunRefused(problem_message)
     try:
-        problem = read_problem(args.problem)
+        problem = get_problem()
     except OSError as error:  # an unreachable URL (urllib's errors are OSErrors)
-        print(f"could not fetch the problem statement: {error}")
-        return 2
+        raise RunRefused(f"could not fetch the problem statement: {error}") from None
 
+    if looks_like_a_missing_folder(repo_arg):  # otherwise git would try to clone it
+        raise RunRefused(f"could not prepare the repo: no such folder: {repo_arg}")
     try:
-        repo = prepare_workspace(args.repo, args.fork, WORKSPACES)
+        repo = prepare_workspace(repo_arg, fork, WORKSPACES)
+        dirty = uncommitted_changes(repo)
+        branch = current_branch(repo)
     except GitError as error:
-        print(f"could not prepare the repo: {error}")
-        return 2
-    if uncommitted_changes(repo):
-        print(f"{repo} has uncommitted changes; commit or stash them first (the factory cleans the working tree).")
-        return 2
-    branch = current_branch(repo)
+        raise RunRefused(f"could not prepare the repo: {error}") from None
+    if dirty:
+        raise RunRefused(f"{repo} has uncommitted changes; commit or stash them first "
+                         "(the factory cleans the working tree).")
     if branch.startswith("automind/"):
-        print(f"{repo} is on the factory branch {branch}; check out the default branch first "
-              "(e.g. git checkout main) so the new run does not build on top of an old one.")
-        return 2
+        raise RunRefused(f"{repo} is on the factory branch {branch}; check out the default branch first "
+                         "(e.g. git checkout main) so the new run does not build on top of an old one.")
 
     def execute(human, on_run_created) -> str:
         proxy = UsageProxy({role: settings.chain(role) for role in ROLES}, events.EventLog(None, echo=False))
@@ -123,11 +165,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             github = GitHub() if settings.git.use_github_prs else None
             return run_v2(repo, problem, settings, asks, AiderEngine(settings, proxy), github,
                           human=human, reporter=make_reporter(settings), proxy=proxy,
-                          change_url=args.change_url, on_run_created=on_run_created)
+                          change_url=change_url, on_run_created=on_run_created)
         finally:
             proxy.stop()
 
-    return launch(args, repo, problem, settings, execute, terminal_human=terminal_question)
+    return PreparedRun(repo, problem, settings, execute)
 
 
 def make_reporter(settings: Settings) -> Reporter | None:
@@ -264,36 +306,45 @@ def run_with_dashboard(args: argparse.Namespace, repo: Path, problem: str, setti
     """
     from dashboard import Dashboard
 
-    live: dict = {}  # filled by the run: its change inbox and its final status
-
-    def start_run(_problem: str, dash: Dashboard) -> None:
-        def created(run: RunV2, inbox: ChangeInbox) -> None:
-            live["inbox"] = inbox
-            dash.attach_v2(run)
-
-        human = None if args.auto else (lambda question: ask_on_page(dash, question))
-        live["status"] = execute(human, created)
-
-    dash = Dashboard(start_run, page="automind.html",
-                     inbox_submit=lambda text: live["inbox"].submit(text, "dashboard"),
-                     metrics=lambda: dashboard_metrics(dash, settings))
-    dash.default_request = problem  # shown read-only at the top of the page
+    dash = Dashboard(None, page="automind.html")
     server = open_dashboard(dash, args)
     if server is None:
         return 1
     try:
         try:
-            dash.run_here(problem)  # a crash is printed by the dashboard and leaves no status
+            status = run_on_dashboard(dash, repo, problem, settings, execute, auto=args.auto)
         except KeyboardInterrupt:  # the run already wrote its CRASHED report
             print(INTERRUPTED)
             return EXIT_INTERRUPTED
-        status = live.get("status", "CRASHED")
         print_outcome(repo, status)
         print("The dashboard stays open with the final picture; press Ctrl+C to stop it.", flush=True)
         wait_for_ctrl_c()
     finally:
         server.shutdown()
     return 0 if status == "DONE" else 1
+
+
+def run_on_dashboard(dash, repo: Path, problem: str, settings: Settings, execute, auto: bool) -> str:
+    """Run the factory in this thread in front of `dash` (already serving); returns the final status.
+
+    The page follows the run, takes change requests and (unless `auto`) answers blocker questions.
+    """
+    live: dict = {}  # filled by the run: its change inbox and its final status
+
+    def start_run(_problem: str, dash) -> None:
+        def created(run: RunV2, inbox: ChangeInbox) -> None:
+            live["inbox"] = inbox
+            dash.attach_v2(run)
+
+        human = None if auto else (lambda question: ask_on_page(dash, question))
+        live["status"] = execute(human, created)
+
+    dash.start_run = start_run
+    dash.inbox_submit = lambda text: live["inbox"].submit(text, "dashboard")
+    dash.metrics_fn = lambda: dashboard_metrics(dash, settings)
+    dash.default_request = problem  # shown read-only at the top of the page
+    dash.run_here(problem)  # a crash is printed by the dashboard and leaves no status
+    return live.get("status", "CRASHED")
 
 
 def ask_on_page(dash, question: str) -> str | None:
@@ -353,6 +404,81 @@ def wait_for_ctrl_c() -> None:
             time.sleep(1)
     except KeyboardInterrupt:
         print("Stopping the dashboard.")
+
+
+# ---------------------------------------------------------------- the Setup & Start page
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    """Serve the setup page; each Start on it runs here, on the main thread (so Ctrl+C reaches the run)."""
+    from dashboard import Dashboard
+    from v2.setup_ui import SetupService
+
+    setup = SetupService(Path(args.config).absolute(), env_path=config.ROOT / ".env",
+                         inputs_dir=config.ROOT / "runs-input", example_path=config.ROOT / "factory.example.toml")
+    dash = Dashboard(None, page="automind.html", setup=setup)
+    server = open_dashboard(dash, args)
+    if server is None:
+        return 1
+    print("Fill in the settings on the page, test the connection, then press Start. Ctrl+C stops.", flush=True)
+    last = ""
+    try:
+        while True:
+            try:
+                request = next_start_request(setup)
+            except KeyboardInterrupt:
+                print("Stopping the dashboard.")
+                return 0 if last in ("", "DONE") else 1
+            try:
+                last = start_from_page(dash, setup, request, Path(args.config)) or last
+            except StoppedBeforeRun:
+                print("Stopped before the run started.")
+                return EXIT_INTERRUPTED
+            except KeyboardInterrupt:  # the run already wrote its CRASHED report
+                print(INTERRUPTED)
+                return EXIT_INTERRUPTED
+            except Exception as error:  # the page shows it; the page stays up for another Start
+                message = f"the run could not start: {type(error).__name__}: {error}"
+                print(message)
+                setup.finish(error=message)
+    finally:
+        server.shutdown()
+
+
+class StoppedBeforeRun(KeyboardInterrupt):
+    """Ctrl+C while the page's repo was being prepared: no run existed, so there is no CRASHED report."""
+
+
+def next_start_request(setup):
+    """Wait for the page's Start in short steps, so Ctrl+C is noticed at once (also on Windows)."""
+    while True:
+        request = setup.next_start(timeout=0.5)
+        if request is not None:
+            return request
+
+
+def start_from_page(dash, setup, request, config_path: Path) -> str:
+    """Run what the page asked for, exactly as `run --ui` would; "" when the run was refused (shown on the page)."""
+    setup.set_phase("preparing")
+    print(f"Start from the page: {request.repo} (problem statement saved as {request.problem_file})", flush=True)
+    try:
+        prepared = prepare_run(config_path, request.repo, request.fork, lambda: request.problem)
+    except RunRefused as error:
+        print(error)
+        setup.finish(error=str(error))
+        return ""
+    except KeyboardInterrupt:
+        setup.finish(error="stopped before the run started")
+        raise StoppedBeforeRun from None
+    setup.set_phase("running")
+    status = "CRASHED"
+    try:
+        status = run_on_dashboard(dash, prepared.repo, prepared.problem, prepared.settings, prepared.execute,
+                                  auto=request.auto)
+    finally:
+        setup.finish(status=status)
+    print_outcome(prepared.repo, status)
+    print("The page shows the final picture; open /setup there to start another run, or press Ctrl+C.", flush=True)
+    return status
 
 
 # ---------------------------------------------------------------- change request, replay
@@ -435,6 +561,12 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(description="AutoMind: an AI software factory for existing repos.")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    ui = sub.add_parser("ui", help="open the Setup & Start page (settings, key, connection test, Start)")
+    ui.add_argument("--config", default="factory.toml", help="settings file the page reads and writes")
+    ui.add_argument("--port", type=int, default=config.UI_PORT, help=f"page port (default {config.UI_PORT})")
+    ui.add_argument("--no-browser", action="store_true", help="do not open a browser window")
+    ui.set_defaults(handler=cmd_ui)
 
     run = sub.add_parser("run", help="run the factory on a repo")
     run.add_argument("--repo", help="git URL or local path")

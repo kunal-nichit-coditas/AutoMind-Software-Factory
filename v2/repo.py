@@ -75,10 +75,12 @@ def prepare_workspace(repo: str, fork: bool, workspaces_dir: Path) -> Path:
     dest = workspaces_dir / _repo_name(repo)
     if dest.exists():
         return dest
-    if fork:
+    if repo.startswith("-"):  # never let a repo argument be read as an option
+        raise GitError(f"not a repo URL or path: {repo}")
+    if fork:  # (gh passes arguments after `--` on to git clone, so the check above guards gh)
         _checked(["gh", "repo", "fork", repo, "--clone=true"], workspaces_dir, CLONE_TIMEOUT, True)
     else:
-        _checked(["git", "clone", repo, str(dest)], workspaces_dir, CLONE_TIMEOUT, True)
+        _checked(["git", "clone", "--", repo, str(dest)], workspaces_dir, CLONE_TIMEOUT, True)
     return dest
 
 

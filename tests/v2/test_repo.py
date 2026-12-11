@@ -272,3 +272,16 @@ def test_commit_paths_commits_only_its_folders_never_env(work):
     assert ".factory/notes.md" in tracked and ".factory/log.jsonl" in tracked
     assert ".factory/.env" not in tracked and "other.txt" not in tracked
     assert r.commit_paths(work, [".factory"], "chore: again") is None
+
+
+def test_prepare_workspace_never_reads_the_repo_as_an_option(tmp_path, monkeypatch):
+    import v2.repo as repo_module
+    calls = []
+    monkeypatch.setattr(repo_module, "_checked", lambda cmd, *rest: calls.append(cmd) or "")
+    with pytest.raises(repo_module.GitError):
+        repo_module.prepare_workspace("--upload-pack=evil", False, tmp_path / "ws")
+    with pytest.raises(repo_module.GitError):
+        repo_module.prepare_workspace("-x", True, tmp_path / "ws")
+    assert calls == []
+    repo_module.prepare_workspace("https://example.com/o/r.git", False, tmp_path / "ws")
+    assert calls[0][:3] == ["git", "clone", "--"] and calls[0][3] == "https://example.com/o/r.git"

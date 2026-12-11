@@ -197,12 +197,32 @@ What the rehearsal found, and what was fixed afterwards:
 
 ## D. Saturday checklist
 
+**The Setup & Start page (no hand-editing of `factory.toml`):**
+1. `python automind.py ui` (options: `--config factory.toml`, `--port 8765`, `--no-browser`). The browser opens the
+   Setup & Start page.
+2. Model: base URL (the exact one the organisers give; e.g. Google's is `/v1beta/openai/`), model name, key variable
+   name, timeout, reasoning tag, edit format; optionally a backup provider. Paste the key and press **Save key**
+   (it goes to `.env`; the page only ever shows "key set ✓"). Reporting: URL, team, auth header (`Header-Name: value`,
+   stored in `factory.toml`, shown only as "set ✓"). Press **Save settings** (the previous file is kept as
+   `factory.toml.bak`; limits, timeouts, git, standards, commands and role overrides are left as they are).
+3. **Test connection**: one tiny request through the usage proxy for the coder role; it shows the answer and seconds,
+   or a readable error.
+4. Repo (GitHub URL or local path), "Fork on GitHub", the problem statement (paste it or "Load from file"; it is kept
+   in `runs-input/`), "Hands-off" (on: the factory assumes instead of asking).
+5. **Start**: the repo is prepared (the same refusals as the CLI: dirty working tree, an `automind/` branch, shown on
+   the page), then the page switches to the live dashboard (change-request box etc.). Ctrl+C in the terminal stops
+   the run exactly like `run --ui`. After the run, the "Setup & Start" link (or `/setup`) starts another one.
+
+Fallback, the CLI (unchanged): edit `factory.toml` / `.env` by hand and use `python automind.py run ... --ui --auto`
+(step 2 below).
+
 Morning (once the protocol and endpoints are shared):
-1. In `factory.toml`: the organisers' endpoint(s) and model ids under `[models.*]` (use the exact base URL the organisers give; OpenAI-compatible endpoints differ, e.g. Google's is `/v1beta/openai/`),
-   and the key in `.env`.
+1. Endpoint(s), model ids and key: on the Setup & Start page (above), or by hand in `factory.toml` (`[models.*]`)
+   and `.env`.
 2. Reporting protocol: edit `report_payload(m)` in `v2/reporter.py` (it receives the metrics dict and returns the
-   request body; currently it sends the metrics as they are). Set `[report] url`, `team`, and `auth_header` as
-   `"Header-Name: value"` if auth is needed. Test with the mock server first (change the mock only if you must).
+   request body; currently it sends the metrics as they are). Set the report URL, team and auth header
+   (`"Header-Name: value"`) on the page or in `[report]`. Test with the mock server first (change the mock only if
+   you must).
 3. If you obtained the Sunset UI docs: fill the TODOs in `standards/sunset-ui.md` and set its `required_text`.
 4. Run the smoke test (B), then a quick `--repo workspaces/practice-js` run against the mock server.
 
@@ -220,7 +240,8 @@ Morning (once the protocol and endpoints are shared):
      test = ".venv\\Scripts\\python.exe -m pytest -q"     # Linux/macOS: .venv/bin/python -m pytest -q
      lint = ""
      ```
-2. `python automind.py run --repo <github-url> --fork --problem <file|text|url> --ui --auto`
+2. On the Setup & Start page: repo, fork, problem statement, Hands-off on, **Start**. CLI fallback:
+   `python automind.py run --repo <github-url> --fork --problem <file|text|url> --ui --auto`
    (or `git clone <url> workspaces/<name>` and pass `--repo workspaces/<name>`; a clean working tree (ignoring
    `.factory/`) on a non-`automind/` branch is required). Drop `--auto` only if someone will watch the page: a BLOCKER
    question then waits up to 10 min for an answer on the page before the factory assumes and goes on. Without `--ui`,
