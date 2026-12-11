@@ -45,6 +45,7 @@ class GateResult:
     new_failures: list[str] = field(default_factory=list)
     test_touched: bool = False
     protected_touched: list[str] = field(default_factory=list)
+    tests_counts: tuple[int, int] | None = None  # (passed, failed) when the test output had counts
     standards_ok: bool = True
     standards_violations: list[str] = field(default_factory=list)
     output: str = ""  # what went wrong, written for the coder's next attempt
@@ -161,6 +162,7 @@ def check_tests(run: RunV2, info: CodebaseInfo, result: GateResult) -> tuple[boo
     if tests.timed_out:
         return False, "timed out", tests.output
     counts = parse_test_counts(tests.output)
+    result.tests_counts = counts
     failing_now = failing_test_ids(tests.output)
     result.new_failures = sorted(failing_now - set(info.baseline_failing))
     baseline_total = info.baseline_passed + info.baseline_failed
@@ -201,5 +203,8 @@ def _finish(run: RunV2, task: Task, result: GateResult, notes: str) -> GateResul
     result.summary = notes
     run.log.emit("gate_result", id=task.id, ok=result.ok, lint_ok=result.lint_ok, tests_ok=result.tests_ok,
                  new_failures=result.new_failures, test_touched=result.test_touched,
+                 available=result.tests_counts is not None,
+                 passed=result.tests_counts[0] if result.tests_counts else 0,
+                 failed=result.tests_counts[1] if result.tests_counts else 0,
                  protected=result.protected_touched, standards_ok=result.standards_ok, notes=notes)
     return result

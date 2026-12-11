@@ -32,6 +32,7 @@ def test_gates_pass_for_code_plus_test(tmp_path):
     assert result.new_failures == [] and result.protected_touched == []
     gate = events(repo, "gate_result")[-1]
     assert gate["ok"] and gate["id"] == "T01"
+    assert gate["available"] and gate["passed"] >= 1 and gate["failed"] == 0
 
 
 def test_gate_empty_diff_fails(tmp_path):

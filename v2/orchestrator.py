@@ -54,6 +54,8 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
     run = RunV2.create(Path(repo_dir), settings, asks, human=human, echo=echo, run_id=run_id)
     if proxy is not None:
         proxy.log = run.log  # every model call's token usage lands in this run's event log
+    if hasattr(reporter, "attach"):
+        reporter.attach(run)  # the reporter reads this run's event log
     record = RunRecord(problem)
 
     with _crash_guard(run, record, reporter):
