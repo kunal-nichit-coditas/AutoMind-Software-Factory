@@ -149,8 +149,9 @@ uses `timeout_s`): the proxy remembers the last 30 successful latencies and, onc
 A request cut by that learned limit is retried once with the full `timeout_s` (decision `adaptive timeout too tight
 (coder/gemma) → retrying with 200 s`) before it counts as a failure, so a learned limit never takes a healthy provider
 down. A change of more than 20 % shows as a decision, e.g. `timeout (coder/gemma) now 186 s (p95 93 s, slowest 93 s)`.
-`timeout_s` is the ceiling. Aider's `--timeout` is the proxy's client timeout (the whole failover chain), so Aider never
-gives up before the proxy. `cooldown_s` (default 300 s) is per provider and applies to 5xx/timeouts only; quota and credit
+`timeout_s` is the ceiling. Aider's `--timeout` is the proxy's client timeout: the worst case of the whole failover
+chain (per provider the learned limit plus the full-timeout retry, plus the 45 s retry budget), so Aider never gives up
+before the proxy. `cooldown_s` (default 300 s) is per provider and applies to 5xx/timeouts only; quota and credit
 exhaustion keep their own rules (the reset time, at least 10 min for daily limits). For Aider the factory writes `.factory/aider/model-settings.yml` (`reasoning_tag`) and passes `--model-settings-file`,
 so Aider strips the tag itself. Upstream 5xx/timeout errors are retried like rate limits.
 

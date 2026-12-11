@@ -543,6 +543,20 @@ def test_client_timeout_stays_above_the_sum_of_effective_timeouts():
     assert proxy.client_timeout("scout") == 200
 
 
+def test_client_timeout_covers_the_adaptive_retry_on_every_provider():
+    """Worst case per provider with a learned limit: the cut try (limit) + the retry (timeout_s) + the retry budget."""
+    from v2.usage_proxy import RETRY_BUDGET_S
+    proxy, gemma, backup, _ = two_providers(200, 900)
+    for _ in range(8):
+        proxy._learn_latency("coder", gemma, 50)   # gemma's limit: 100 s
+        proxy._learn_latency("coder", backup, 40)  # backup's limit: 80 s
+    worst = (100 + 200) + (80 + 900) + RETRY_BUDGET_S * 2
+    assert proxy.effective_timeout(gemma, "coder") == 100 and proxy.effective_timeout(backup, "coder") == 80
+    assert proxy.client_timeout("coder") >= worst
+    fresh, *_ = two_providers(200, 900)  # nothing learned yet: just the timeouts
+    assert fresh.client_timeout("coder") == 200 + 900 + RETRY_BUDGET_S * 2
+
+
 def test_early_short_calls_do_not_cut_a_slow_healthy_call(pair, monkeypatch):
     """Short calls teach a tight limit; a slower (healthy) answer is cut by it, retried once with the
     full timeout_s, succeeds, and teaches the limit. No failover, no provider marked down."""

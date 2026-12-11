@@ -201,16 +201,21 @@ class UsageProxy:
     def client_timeout(self, role: str) -> float:
         """How long a client should wait for one request: every provider in the chain may be tried.
 
-        Never shorter than the sum of the providers' effective (adaptive) timeouts, so a client
-        (Aider) never gives up before the proxy does.
+        Covers the worst case, so a client (Aider) never gives up before the proxy does: per provider
+        the learned limit plus the retry with the full timeout_s (or just timeout_s while nothing is
+        learned), plus the retry budget.
         """
         chain = self.chains.get(role) or []
         if not chain:
             return DEFAULT_TIMEOUT_S
-        longest = [max(p.timeout_s, self.effective_timeout(p, role)) for p in chain]
         if len(chain) == 1:
-            return longest[0]
-        return sum(longest) + RETRY_BUDGET_S * len(chain)
+            return chain[0].timeout_s  # single-provider roles: no adaptive limit, no proxy retries
+        return sum(self._worst_case_s(p, role) for p in chain) + RETRY_BUDGET_S * len(chain)
+
+    def _worst_case_s(self, provider: ModelRole, role: str) -> float:
+        """The longest one request can wait on `provider`: a cut adaptive try plus the full-timeout retry."""
+        limit = self.effective_timeout(provider, role)
+        return limit + provider.timeout_s if limit < provider.timeout_s else provider.timeout_s
 
     def effective_timeout(self, provider: ModelRole, role: str) -> float:
         """The upstream timeout for one of `role`'s requests to `provider`.
