@@ -146,6 +146,44 @@ def _detect_node(repo: Path) -> dict:
     }
 
 
+def _uses_scope(repo: Path, scope: str) -> bool:
+    """Does any package.json (root or up to two workspace levels, not node_modules) depend on `scope/...`?"""
+    for pattern in ("package.json", "*/package.json", "*/*/package.json"):
+        for path in repo.glob(pattern):
+            if "node_modules" not in path.parts and f'"{scope}/' in _read(path):
+                return True
+    return False
+
+
+def ensure_private_registry(repo: Path, scope: str, registry: str, home: Path | None = None) -> list[str]:
+    """Private npm packages (agents.md of the registry): the scope line goes into the project's `.npmrc`
+    (committed); the personal token lives only in ~/.npmrc (or NPM_<...>_TOKEN for Yarn 2+/Bun), never here.
+
+    Returns what was done or is missing, for the run log. Never raises.
+    """
+    try:
+        scope, registry = scope.strip(), registry.strip()
+        if not scope or not registry or not _uses_scope(repo, scope):
+            return []
+        registry = registry if registry.endswith("/") else registry + "/"
+        notes = []
+        npmrc = repo / ".npmrc"
+        text = _read(npmrc) if npmrc.is_file() else ""
+        if f"{scope}:registry=" not in text:
+            line = f"{scope}:registry={registry}"
+            npmrc.write_text((text if not text or text.endswith("\n") else text + "\n") + line + "\n", encoding="utf-8")
+            notes.append(f"added `{line}` to the project's .npmrc")
+        host = registry.split("://", 1)[-1]
+        home_rc = (home or Path.home()) / ".npmrc"
+        has_token = home_rc.is_file() and f"//{host}:_authToken=" in _read(home_rc)
+        if not has_token:
+            notes.append(f"no token for {host} in ~/.npmrc → {scope} packages will fail to install (401); "
+                         "log in on the registry's setup page and add the token line to ~/.npmrc")
+        return notes
+    except OSError as error:
+        return [f"could not set up the private npm registry ({error})"]
+
+
 VENV_PYTHON = r".venv\Scripts\python.exe" if sys.platform == "win32" else ".venv/bin/python"
 
 
