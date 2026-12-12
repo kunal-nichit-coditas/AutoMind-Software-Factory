@@ -247,3 +247,11 @@ def test_private_registry_ignored_when_unused_or_unset(tmp_path):
     assert ensure_private_registry(tmp_path, "@acme", "https://npm.example.com/", home=tmp_path) == []
     assert ensure_private_registry(tmp_path, "", "", home=tmp_path) == []
     assert not (tmp_path / ".npmrc").exists()
+
+
+def test_tool_env_defaults_for_pnpm11_and_utf8(monkeypatch):
+    from v2.commands import safe_environ
+    monkeypatch.delenv("pnpm_config_strict_dep_builds", raising=False)
+    monkeypatch.setenv("PYTHONIOENCODING", "latin-1")  # the user's own value wins
+    env = safe_environ()
+    assert env["pnpm_config_strict_dep_builds"] == "false" and env["PYTHONIOENCODING"] == "latin-1"
