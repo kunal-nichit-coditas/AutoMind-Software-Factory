@@ -116,9 +116,8 @@
     <div class="row">
       <label class="field">Repo <span class="hint">(GitHub URL or local path)</span>
         <input type="text" id="repo" autocomplete="off" spellcheck="false"
-               placeholder="https://github.com/org/repo or workspaces/name"></label>
+               placeholder="https://github.com/you/repo (needs push access) or workspaces/name"></label>
       <div>
-        <label class="check"><input type="checkbox" id="fork"> Fork on GitHub (instead of cloning)</label>
         <label class="check"><input type="checkbox" id="auto" checked> Hands-off: assume instead of asking</label>
       </div>
     </div>
@@ -378,7 +377,7 @@ $("start").addEventListener("click", async () => {
   starting = true; updateStart();
   setNote("start-note", "Starting…", "busy");
   try {
-    await postJSON("/api/setup/start", { repo: $("repo").value.trim(), fork: $("fork").checked,
+    await postJSON("/api/setup/start", { repo: $("repo").value.trim(),
                                          problem: $("problem").value, auto: $("auto").checked });
     followStart();
   } catch (error) {

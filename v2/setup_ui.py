@@ -282,7 +282,7 @@ class SetupService:
         except OSError as error:
             self.finish(error=f"could not save the problem statement: {error}")
             return 500, {"error": f"could not save the problem statement: {error}"}
-        self._starts.put(StartRequest(repo=repo, fork=bool(body.get("fork", False)), problem=problem,
+        self._starts.put(StartRequest(repo=repo, fork=False, problem=problem,  # the page always clones the given repo
                                       auto=bool(body.get("auto", True)), problem_file=problem_file))
         return 202, {"started": True, "problem_file": problem_file.name}
 

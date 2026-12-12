@@ -207,7 +207,7 @@ What the rehearsal found, and what was fixed afterwards:
    `factory.toml.bak`; limits, timeouts, git, standards, commands and role overrides are left as they are).
 3. **Test connection**: one tiny request through the usage proxy for the coder role; it shows the answer and seconds,
    or a readable error.
-4. Repo (GitHub URL or local path), "Fork on GitHub", the problem statement (paste it or "Load from file"; it is kept
+4. Repo (a GitHub URL you can push to, or a local path; the page clones it — no fork), the problem statement (paste it or "Load from file"; it is kept
    in `runs-input/`), "Hands-off" (on: the factory assumes instead of asking).
 5. **Start**: the repo is prepared (the same refusals as the CLI: dirty working tree, an `automind/` branch, shown on
    the page), then the page switches to the live dashboard (change-request box etc.). Ctrl+C in the terminal stops
@@ -240,8 +240,8 @@ Morning (once the protocol and endpoints are shared):
      test = ".venv\\Scripts\\python.exe -m pytest -q"     # Linux/macOS: .venv/bin/python -m pytest -q
      lint = ""
      ```
-2. On the Setup & Start page: repo, fork, problem statement, Hands-off on, **Start**. CLI fallback:
-   `python automind.py run --repo <github-url> --fork --problem <file|text|url> --ui --auto`
+2. On the Setup & Start page: repo URL (yours, with push access), problem statement, Hands-off on, **Start**. CLI fallback:
+   `python automind.py run --repo <github-url> --problem <file|text|url> --ui --auto`
    (or `git clone <url> workspaces/<name>` and pass `--repo workspaces/<name>`; a clean working tree (ignoring
    `.factory/`) on a non-`automind/` branch is required). Drop `--auto` only if someone will watch the page: a BLOCKER
    question then waits up to 10 min for an answer on the page before the factory assumes and goes on. Without `--ui`,

@@ -493,7 +493,7 @@ def test_start_hands_the_request_to_the_main_thread(site, paths):
                                                    "problem": problem, "auto": False})
     assert status == 202 and body["started"] is True
     request = d.setup.next_start(timeout=1)
-    assert (request.repo, request.fork, request.problem, request.auto) == ("https://github.com/o/r", True,
+    assert (request.repo, request.fork, request.problem, request.auto) == ("https://github.com/o/r", False,
                                                                            problem, False)
     assert request.problem_file.parent == paths["inputs"]
     assert request.problem_file.read_text(encoding="utf-8") == problem
