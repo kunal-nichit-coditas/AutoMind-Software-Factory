@@ -548,7 +548,7 @@ def test_setup_page_renders_text_only():
     assert "innerHTML" not in page and "outerHTML" not in page and "insertAdjacentHTML" not in page
     assert 'src="http' not in page and 'href="http' not in page
     assert "<script src" not in page and "<link " not in page  # no external resources
-    assert 'type="password"' in page
+    assert 'type: "password"' in page  # API key boxes are password fields
 
 
 # ---------------------------------------------------------------- `automind.py ui`
