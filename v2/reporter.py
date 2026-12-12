@@ -17,6 +17,7 @@ from v2.settings import Settings
 from v2.tasks import load_tasks
 
 TIMEOUT_S = 5  # Factory Floor guide: "use a short timeout (about 5 seconds)"
+USER_AGENT = "AutoMind-Factory/2.0"  # the default Python-urllib agent is blocked by some proxies (HTTP 403, code 1010)
 DEBOUNCE_S = 10  # notify() sends at most this often
 
 
@@ -267,7 +268,7 @@ class Reporter:
 
     def _post(self, payload: dict, timeout: float) -> int:
         request = urllib.request.Request(self.cfg.url, data=json.dumps(payload).encode("utf-8"), method="POST",
-                                         headers={"Content-Type": "application/json"})
+                                         headers={"Content-Type": "application/json", "User-Agent": USER_AGENT})
         auth = parse_auth_header(self.cfg.auth_header)
         if not auth:  # the team token can also live in .env / the environment as FACTORY_TOKEN
             import config
