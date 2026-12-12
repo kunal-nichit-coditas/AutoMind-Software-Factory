@@ -201,9 +201,10 @@ What the rehearsal found, and what was fixed afterwards:
 1. `python automind.py ui` (options: `--config factory.toml`, `--port 8765`, `--no-browser`). The browser opens the
    Setup & Start page.
 2. Model: base URL (the exact one the organisers give; e.g. Google's is `/v1beta/openai/`), model name, key variable
-   name, timeout, reasoning tag, edit format; optionally a backup provider. Paste the key and press **Save key**
-   (it goes to `.env`; the page only ever shows "key set ✓"). Reporting: URL, team, auth header (`Header-Name: value`,
-   stored in `factory.toml`, shown only as "set ✓"). Press **Save settings** (the previous file is kept as
+   name; optionally a backup provider. Paste the key and press **Save key** (it goes to `.env`; the page only ever
+   shows "key set ✓"). Reporting: URL and team. Timeout, reasoning tag, edit format and an auth header are not on the
+   page: they keep their values in `factory.toml` (edit it by hand only if the organisers require an auth header).
+   Press **Save settings** (the previous file is kept as
    `factory.toml.bak`; limits, timeouts, git, standards, commands and role overrides are left as they are).
 3. **Test connection**: one tiny request through the usage proxy for the coder role; it shows the answer and seconds,
    or a readable error.

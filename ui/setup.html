@@ -96,11 +96,6 @@
       <input type="text" id="report-url" autocomplete="off" spellcheck="false"></label>
     <label class="field">Team name
       <input type="text" id="report-team" autocomplete="off"></label>
-    <label class="field">Auth header <span class="hint">("Header-Name: value", optional)</span>
-      <input type="password" id="report-auth" autocomplete="off" spellcheck="false"
-             placeholder="leave blank to keep the saved one"></label>
-    <p class="note">Auth header: <span id="auth-state" class="badge no">not set</span></p>
-    <label class="check" id="clear-auth-row" hidden><input type="checkbox" id="clear-auth"> Remove the saved auth header</label>
 
     <h2 style="margin-top:22px"><span class="step">3</span>Save and test</h2>
     <div class="actions">
@@ -170,10 +165,6 @@ function providerForm(prefix) {
     field("Base URL", "(OpenAI-compatible, e.g. …/v1)", text("-base", "https://api.example.com/v1")),
     field("Model name", "", text("-model", "model id")),
     el("div", { className: "row" },
-      field("Timeout (s)", "(30–3600)", el("input", { type: "number", id: prefix + "-timeout", min: 30, max: 3600, step: 1 })),
-      field("Edit format", "", select("-format", [["whole", "whole (safer)"], ["diff", "diff"]]))),
-    field("Reasoning tag", "(models that write their thinking inline)", select("-reason", [["", "none"], ["think", "<think>"], ["thought", "<thought>"]])),
-    el("div", { className: "row" },
       field("Key variable name", "", text("-keyenv", "OPENWEIGHT_API_KEY")),
       field("API key", "", el("input", { type: "password", id: prefix + "-key", autocomplete: "off", placeholder: "paste to set or replace" }))),
     el("div", { className: "actions" },
@@ -188,20 +179,21 @@ function providerForm(prefix) {
 function fillProvider(prefix, p) {
   $(prefix + "-base").value = p.base_url || "";
   $(prefix + "-model").value = p.model || "";
-  $(prefix + "-timeout").value = p.timeout_s || 200;
-  $(prefix + "-format").value = p.edit_format === "diff" ? "diff" : "whole";
-  $(prefix + "-reason").value = ["think", "thought"].includes(p.reasoning_tag) ? p.reasoning_tag : "";
+  // Not shown on the page: kept as they are in the settings file (or the safe defaults) when saving.
+  advanced[prefix] = { timeout_s: p.timeout_s || 200, reasoning_tag: p.reasoning_tag || "",
+                       edit_format: p.edit_format === "diff" ? "diff" : "whole" };
   $(prefix + "-keyenv").value = p.key_env || "OPENWEIGHT_API_KEY";
 }
 
 function readProvider(prefix) {
   return {
     base_url: $(prefix + "-base").value.trim(), model: $(prefix + "-model").value.trim(),
-    key_env: $(prefix + "-keyenv").value.trim(), timeout_s: Number($(prefix + "-timeout").value || 200),
-    reasoning_tag: $(prefix + "-reason").value, edit_format: $(prefix + "-format").value,
+    key_env: $(prefix + "-keyenv").value.trim(),
+    ...(advanced[prefix] || { timeout_s: 200, reasoning_tag: "", edit_format: "whole" }),
   };
 }
 
+const advanced = {};    // timeout / reasoning tag / edit format per provider form, kept from the settings file
 const keyPresent = {};  // key variable name (lower case) -> set? (from the server)
 
 function rememberKeys() {
@@ -245,7 +237,7 @@ function readSettings() {
     primary: readProvider("primary"),
     backup: $("use-backup").checked ? readProvider("backup") : null,
     report: { url: $("report-url").value.trim(), team: $("report-team").value.trim(),
-              auth_header: $("report-auth").value, clear_auth_header: $("clear-auth").checked },
+              auth_header: "", clear_auth_header: false },  // auth header: edit factory.toml if ever needed
   };
 }
 
@@ -273,11 +265,6 @@ function fill(v) {
   $("more-backups").textContent = "Further backups from the settings file are kept after this one: " + more.join(", ");
   $("report-url").value = v.report.url || "";
   $("report-team").value = v.report.team || "";
-  $("report-auth").value = "";
-  $("clear-auth").checked = false;
-  $("auth-state").textContent = v.report.auth_header_set ? "set ✓" : "not set";
-  $("auth-state").className = "badge " + (v.report.auth_header_set ? "ok" : "no");
-  $("clear-auth-row").hidden = !v.report.auth_header_set;
   rememberKeys();
   showKeyState("primary"); showKeyState("backup");
   savedForm = v.config_exists && !v.config_error ? formKey() : null;
