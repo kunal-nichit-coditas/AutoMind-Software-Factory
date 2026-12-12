@@ -46,6 +46,12 @@ def _now_line(m: dict, events: list[dict]) -> str:
         kind = event.get("type")
         if kind == "task_started":
             return f"{event.get('id')}: {event.get('title', '')}"[:200]
+        if kind == "task_finished":
+            return f"{event.get('id')} {event.get('status', '')}"[:200]
+        if kind == "change_request_received":
+            return f"new story {event.get('id')}: {str(event.get('text', '')).splitlines()[0] if event.get('text') else ''}"[:200]
+        if kind == "station_started":
+            return f"{event.get('station')} (attempt {event.get('attempt', 1)})"[:200]
         if kind in ("decision", "stage"):
             return str(event.get("text") or f"stage {event.get('name')}")[:200]
     return "starting"
