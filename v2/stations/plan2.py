@@ -23,7 +23,8 @@ Reply with a JSON array ONLY (no prose, no code fence). Each element is an objec
   "depends_on": ids of earlier tasks this one needs ([] if none)
 
 Every acceptance criterion must be covered by some task. Reuse existing modules and conventions. Use at most {max_tasks} tasks.
-Every task must change files: never plan a task that only runs tests, typecheck, build, lint or a review (the factory runs all of those after every task). Keep a function, its export and its tests in ONE task; fewer, complete tasks are better than many tiny ones."""
+Every task must change files: never plan a task that only runs tests, typecheck, build, lint or a review (the factory runs all of those after every task). Keep a function, its export and its tests in ONE task; fewer, complete tasks are better than many tiny ones.
+The README must describe the new feature: put README.md in the files_to_edit of the last task (or of the one that finishes the feature)."""
 
 
 def _extract_json_array(text: str) -> list:
