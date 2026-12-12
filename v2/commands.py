@@ -329,8 +329,12 @@ def _parse_go(output: str):
     return (passed, failed) if passed or failed else None
 
 
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")  # colour codes (vitest colours even when piped)
+
+
 def parse_test_counts(output: str) -> tuple[int, int] | None:
     """Return (passed, failed) from a known runner's output, else None."""
+    output = ANSI.sub("", output or "")
     for parser in (_parse_cargo, _parse_maven, _parse_jest_vitest,
                    _parse_pytest, _parse_mocha, _parse_node_test, _parse_go):
         try:
@@ -344,7 +348,7 @@ def parse_test_counts(output: str) -> tuple[int, int] | None:
 
 def failing_test_ids(output: str) -> set[str]:
     """Best-effort set of failing test names (pytest, jest, go, mocha)."""
-    output = output or ""
+    output = ANSI.sub("", output or "")
     ids = set()
     # pytest: "FAILED path::test - message" / "ERROR path::test"
     ids.update(re.findall(r"^(?:FAILED|ERROR) (\S+::\S+)", output, re.M))
