@@ -14,12 +14,12 @@ import re
 from dataclasses import dataclass, field
 
 from v2.commands import parse_test_counts, run_cmd
-from v2.repo import diff
+from v2.repo import diff, factory_base
 from v2.runctx2 import RunV2
 from v2.stations.gates import GATE_ENV, GateResult, check_tests
 from v2.stations.scout import CodebaseInfo
 
-DIFF_CHARS = 40_000
+DIFF_CHARS = 120_000  # a full-stack feature is large; the reviewer models take 128k+ tokens
 NOTES_CHARS = 2000
 TRUE_WORDS = {"true", "yes", "met", "pass", "passed", "ok"}
 AC_ID = re.compile(r"\bAC\d+\b")
@@ -141,11 +141,13 @@ def accept(run: RunV2, spec: str, info: CodebaseInfo, integration: str, default:
     # --- 3. The reviewer checks every acceptance criterion against the whole diff ----------------
     spec = label_acceptance_criteria(spec)
     ids = ac_ids(spec)
-    change = diff(run.repo, default, max_chars=DIFF_CHARS, skip="factory-logs")
+    # the factory works on the default branch itself: compare with where its work began, not with `default`
+    base = factory_base(run.repo, getattr(run, "base_sha", None) or default)
+    change = diff(run.repo, base, max_chars=DIFF_CHARS, skip="factory-logs")
     prompt = (f"## Spec\n{spec}\n\n## Tests\n{result.test_summary} (ok: {result.tests_ok})\n"
               f"## Lint\n{'ok' if result.lint_ok else 'worse than at baseline'}\n\n"
               f"## Criteria to judge\n{', '.join(ids) or '(none found)'}\n\n"
-              f"## Diff ({integration} vs {default})\n```diff\n{change}\n```\n")
+              f"## Diff (all of the factory's work: {base[:10]}..HEAD)\n```diff\n{change}\n```\n")
     try:
         reply = run.call("reviewer", "accept", SYSTEM, prompt)
     except Exception as error:  # the reviewer is down: report it honestly, Deliver still runs

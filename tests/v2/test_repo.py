@@ -285,3 +285,16 @@ def test_prepare_workspace_never_reads_the_repo_as_an_option(tmp_path, monkeypat
     assert calls == []
     repo_module.prepare_workspace("https://example.com/o/r.git", False, tmp_path / "ws")
     assert calls[0][:3] == ["git", "clone", "--"] and calls[0][3] == "https://example.com/o/r.git"
+
+
+def test_factory_base_is_the_parent_of_the_factorys_first_commit(tmp_path):
+    from tests.v2.fixtures import make_python_repo
+    from v2.repo import commit_paths, factory_base, git
+    repo = make_python_repo(tmp_path)
+    start = git(["rev-parse", "HEAD"], repo)
+    assert factory_base(repo, "fallback") == "fallback"  # no factory commit yet
+    (repo / "a.txt").write_text("a", encoding="utf-8")
+    commit_paths(repo, ["a.txt"], "feat: a")
+    (repo / "b.txt").write_text("b", encoding="utf-8")
+    commit_paths(repo, ["b.txt"], "feat: b")
+    assert factory_base(repo, "fallback") == start
