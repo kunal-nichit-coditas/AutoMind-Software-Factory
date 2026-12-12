@@ -285,10 +285,11 @@ def _parse_maven(output: str):
 
 def _parse_jest_vitest(output: str):
     # jest: "Tests:  1 failed, 4 passed, 5 total"; vitest: "Tests  2 failed | 7 passed (9)"
-    lines = re.findall(r"^[ \t]*Tests:?[ \t]+(.*(?:passed|failed).*)$", output, re.M)
+    # pnpm -r / workspaces prefix each line ("apps/api test:   Tests  2 passed (2)") and print one per package: sum
+    lines = re.findall(r"^(?:[\w@./-]+ test:)?[ \t]*Tests:?[ \t]+(.*(?:passed|failed).*)$", output, re.M)
     if not lines:
         return None
-    return _count(r"(\d+) passed", lines[-1]), _count(r"(\d+) failed", lines[-1])
+    return sum(_count(r"(\d+) passed", line) for line in lines), sum(_count(r"(\d+) failed", line) for line in lines)
 
 
 def _parse_pytest(output: str):
