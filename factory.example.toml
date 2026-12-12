@@ -94,9 +94,12 @@ install = ""
 test = ""
 lint = ""
 
+# Progress reports (pipeline at start, a heartbeat every interval_s and on changes, done at the end).
+# Example url: "http://SERVER:8787/v1/events". The team token goes in .env as FACTORY_TOKEN and is sent as
+# "Authorization: Bearer <token>"; auth_header ("Name: value") is only for servers that want another header.
 [report]
 url = ""
-interval_s = 180
+interval_s = 60
 team = "AutoMind"
 auth_header = ""
 
