@@ -223,3 +223,27 @@ def test_run_cmd_hides_secret_looking_variables(tmp_path, monkeypatch):
     assert res.ok and "None visible" in res.output and "sk-should-not-leak" not in res.output
     res = run_cmd(f'"{sys.executable}" -c "{code}"', tmp_path, 30, {"PYTHONDONTWRITEBYTECODE": "1"})
     assert "None visible" in res.output
+
+
+def test_private_registry_scope_line_added_and_missing_token_reported(tmp_path):
+    from v2.commands import ensure_private_registry
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    (repo / "apps/web").mkdir(parents=True)
+    home.mkdir()
+    (repo / "package.json").write_text('{"name": "x"}', encoding="utf-8")
+    (repo / "apps/web/package.json").write_text('{"dependencies": {"@acme/ui": "1.0.0"}}', encoding="utf-8")
+    (repo / ".npmrc").write_text("auto-install-peers=true", encoding="utf-8")
+    notes = ensure_private_registry(repo, "@acme", "https://npm.example.com", home=home)
+    assert (repo / ".npmrc").read_text(encoding="utf-8") == \
+        "auto-install-peers=true\n@acme:registry=https://npm.example.com/\n"
+    assert notes[0].startswith("added") and "401" in notes[1]
+    (home / ".npmrc").write_text("//npm.example.com/:_authToken=t\n", encoding="utf-8")
+    assert ensure_private_registry(repo, "@acme", "https://npm.example.com/", home=home) == []  # nothing to do
+
+
+def test_private_registry_ignored_when_unused_or_unset(tmp_path):
+    from v2.commands import ensure_private_registry
+    (tmp_path / "package.json").write_text('{"dependencies": {"react": "19"}}', encoding="utf-8")
+    assert ensure_private_registry(tmp_path, "@acme", "https://npm.example.com/", home=tmp_path) == []
+    assert ensure_private_registry(tmp_path, "", "", home=tmp_path) == []
+    assert not (tmp_path / ".npmrc").exists()

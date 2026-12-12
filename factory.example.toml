@@ -124,3 +124,10 @@ install_s = 600
 test_s = 300
 lint_s = 120
 aider_s = 600     # one Aider run; raised automatically to the coder's request timeout (failover chain) + 120 s
+
+# A private npm registry for one package scope. When the target repo depends on `<scope>/...`, the factory
+# adds `<scope>:registry=<registry>` to the project's .npmrc (committed). Your personal token goes in
+# ~/.npmrc only (`//<registry host>/:_authToken=...`), never in the project.
+# [npm]
+# scope = "@acme"
+# registry = "https://npm.example.com/"

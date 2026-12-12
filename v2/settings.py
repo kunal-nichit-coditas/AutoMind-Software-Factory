@@ -49,6 +49,14 @@ class StandardsSettings:
 
 
 @dataclass
+class NpmSettings:
+    """A private npm registry for one package scope (e.g. scope = "@acme", registry = "https://npm.example.com/").
+    The project gets the scope line in its `.npmrc`; the personal token stays in ~/.npmrc."""
+    scope: str = ""
+    registry: str = ""
+
+
+@dataclass
 class Limits:
     max_tasks: int = 8
     task_attempts: int = 3
@@ -74,6 +82,7 @@ class Settings:
     inbox: InboxSettings = field(default_factory=InboxSettings)
     git: GitSettings = field(default_factory=GitSettings)
     standards: StandardsSettings = field(default_factory=StandardsSettings)
+    npm: NpmSettings = field(default_factory=NpmSettings)
     limits: Limits = field(default_factory=Limits)
     timeouts: Timeouts = field(default_factory=Timeouts)
 
@@ -155,6 +164,7 @@ def load_settings(path: Path | None) -> Settings:
         inbox=_build(InboxSettings, data.get("inbox", {})),
         git=_build(GitSettings, data.get("git", {})),
         standards=_build(StandardsSettings, data.get("standards", {})),
+        npm=_build(NpmSettings, data.get("npm", {})),
         limits=_build(Limits, data.get("limits", {})),
         timeouts=_build(Timeouts, data.get("timeouts", {})),
     )

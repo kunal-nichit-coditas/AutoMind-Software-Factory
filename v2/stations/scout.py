@@ -11,8 +11,8 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from v2.commands import detect_commands, failing_test_ids, parse_test_counts, run_cmd
-from v2.repo import git
+from v2.commands import detect_commands, ensure_private_registry, failing_test_ids, parse_test_counts, run_cmd
+from v2.repo import commit_paths, git
 from v2.runctx2 import RunV2
 from v2.standards import detect_applicable, load_standards, scout_section, standards_dir
 
@@ -132,6 +132,13 @@ def _run_baseline(run: RunV2, commands: dict) -> tuple[bool, int, int, set[str],
     Returns (tests_available, passed, failed, failing, lint_available, lint_clean, summary).
     """
     t = run.settings.timeouts
+    for note in ensure_private_registry(run.repo, run.settings.npm.scope, run.settings.npm.registry):
+        run.log.emit("decision", text=f"private npm registry: {note}")
+        if note.startswith("added"):
+            try:
+                commit_paths(run.repo, [".npmrc"], "chore: project .npmrc for the private npm registry")
+            except Exception as error:  # the file stays; install still reads it
+                run.log.emit("decision", text=f"could not commit .npmrc ({str(error)[-150:]})")
     if commands.get("install"):
         res = run_cmd(commands["install"], run.repo, t.install_s)
         if not res.ok:
