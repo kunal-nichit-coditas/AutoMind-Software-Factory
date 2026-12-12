@@ -202,3 +202,25 @@ def test_unnamed_failures_cannot_be_matched_to_the_baseline(tmp_path):
                      baseline_failing={"old test"})
     result = run_gates(run, make_task(), info, base)
     assert not result.ok and "can't verify" in result.output
+
+
+def test_new_dependency_reinstalls_and_keeps_the_lockfile(tmp_path):
+    from v2.stations.gates import _unfrozen
+    assert _unfrozen("pnpm install --frozen-lockfile && docker compose up -d --wait") == \
+        "pnpm install && docker compose up -d --wait"
+    assert _unfrozen("npm ci") == "npm install"
+
+
+def test_package_json_change_reinstalls_and_lockfile_stays(tmp_path):
+    run, repo, _ = make_run(tmp_path)
+    base = head(repo)
+    write(repo, "calc.py", MUL_CODE)
+    write(repo, "test_mul.py", MUL_TEST)
+    write(repo, "package.json", '{"dependencies": {"left-pad": "1.3.0"}}')
+    write(repo, "pnpm-lock.yaml", "lockfileVersion: 9\n")
+    install = 'python -c "open(\'installed.flag\', \'w\').write(\'x\')"'
+    info = make_info(commands={"install": install, "test": "python -m pytest -q", "lint": ""})
+    result = run_gates(run, make_task(files_to_edit=["calc.py", "test_mul.py", "package.json"]), info, base)
+    assert result.ok, result.output
+    assert (repo / "installed.flag").is_file() and (repo / "pnpm-lock.yaml").is_file()
+    assert "package.json changed → reinstalled (ok)" in decisions(repo)
