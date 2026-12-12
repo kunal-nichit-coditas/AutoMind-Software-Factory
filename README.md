@@ -1,13 +1,16 @@
 # AutoMind v2 (buildathon edition)
 
 v2 works on an **existing git repo**: it reads the code (Scout), writes a spec and a task list, then for each task
-edits with Aider, runs deterministic gates (lint, tests against the baseline, standards, protected paths), gets an AI
-review and merges a PR into an integration branch. A change request can arrive mid-run. It reports progress to a
-URL and shows a live dashboard. Open-weight models only.
+edits with Aider, runs deterministic gates (lint/typecheck/build, tests against the baseline, standards, protected
+paths), gets an AI review, merges the task into `main` and pushes it under its own git name. New GitHub issues and
+change requests are absorbed mid-run. It writes `FACTORY.md` and `factory-logs/` into the repo, reports progress to
+a URL (Bearer team token) and shows a live dashboard. Any OpenAI-compatible endpoint, with provider failover.
+
+**To reuse it, start with [INSTRUCTION.md](INSTRUCTION.md)** (prerequisites, configuration, running, outputs).
 
 ```
 python automind.py ui                       # Setup & Start page: model, key, reporting, test, repo + problem, Start
-python automind.py run --repo <path|git-url> --problem <file|text|url> [--fork] [--ui] [--auto]
+python automind.py run --repo <path|git-url> --problem <file|text|url> [--ui] [--auto]
 python automind.py change-request --repo <path> "<what should change>"
 python automind.py replay <repo> --ui
 python automind.py run --fake --ui          # scripted rehearsal, no models, no key
@@ -15,7 +18,7 @@ python rehearsal/make_practice_repo.py      # practice repos in workspaces/
 python tools/mock_report_server.py          # stand-in for the central report server
 ```
 
-Setup, rehearsal and the Saturday checklist: [REHEARSAL.md](REHEARSAL.md). How it works: [LEARN.md](LEARN.md)
+Step-by-step: [INSTRUCTION.md](INSTRUCTION.md). Rehearsal checklist: [REHEARSAL.md](REHEARSAL.md). How it works: [LEARN.md](LEARN.md)
 (v2 section). Config: `factory.example.toml`; project rules: `standards/README.md`. The v1 docs follow.
 
 ---
@@ -101,4 +104,7 @@ aider --version
 ```
 
 2. Copy `factory.example.toml` to `factory.toml` and fill in your model endpoints. Put API keys
-   in `.env` under the names given by each role's `key_env` (e.g. `OPENWEIGHT_API_KEY`).
+   in `.env` under the names given by each role's `key_env` (e.g. `OPENWEIGHT_API_KEY`), and the report
+   team token as `FACTORY_TOKEN`. Full steps: [INSTRUCTION.md](INSTRUCTION.md).
+
+License: MIT ([LICENSE](LICENSE)).
