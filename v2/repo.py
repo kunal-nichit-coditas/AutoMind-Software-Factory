@@ -205,6 +205,18 @@ def diff(repo: Path, base: str, max_chars: int = 60000, skip: str | None = None)
     return text
 
 
+def factory_base(repo: Path, fallback: str) -> str:
+    """The commit the factory's work started from: the parent of the oldest commit made under the factory's
+    git name on this branch (so a rerun still sees earlier runs' work), else `fallback`."""
+    name = FACTORY_IDENTITY[1].split("=", 1)[1]
+    first = git(["log", "--reverse", "--format=%H", f"--author={name}", "HEAD"], repo, check=False).splitlines()
+    if first:
+        parent = git(["rev-parse", "-q", "--verify", f"{first[0]}^"], repo, check=False)
+        if parent:
+            return parent
+    return fallback
+
+
 def commit_count(repo: Path, base: str) -> int:
     return int(git(["rev-list", "--count", f"{base}..HEAD"], repo))
 
