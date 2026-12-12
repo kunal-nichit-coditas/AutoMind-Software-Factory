@@ -302,3 +302,11 @@ def test_socket_timeout_is_reported_as_timeout(tmp_path, monkeypatch, error):
     monkeypatch.setattr(Reporter, "_post", boom)
     assert rep.send() is False
     assert [e["error"] for e in run.log.since(0) if e["type"] == "report_sent"] == ["timeout"]
+
+
+def test_now_line_follows_change_requests_and_finished_tasks():
+    from v2.reporter import _now_line
+    events = [{"type": "task_started", "id": "T01", "title": "x"}, {"type": "task_finished", "id": "T01", "status": "done"}]
+    assert _now_line({}, events) == "T01 done"
+    events.append({"type": "change_request_received", "id": "CR-1", "text": "GitHub issue #2: Story\n\nbody"})
+    assert _now_line({}, events) == "new story CR-1: GitHub issue #2: Story"
