@@ -128,6 +128,11 @@ def _build_and_merge(run: RunV2, task: Task, engine: CodeEngine, info: CodebaseI
     # --- Phase 2: code, then deterministic gates (fix attempts get the gate output) ------------
     attempts = _Attempts(run, task, engine, info, base)
     gate = attempts.code_until_green(feedback="", max_attempts=limits.task_attempts)
+    if attempts.nothing_to_do:
+        run.log.emit("decision", text=f"{task.id}: no changes needed (already covered by earlier tasks) → done; "
+                                      "Accept still checks the acceptance criteria")
+        git(["checkout", integration], run.repo)
+        return {"mode": "none", "pr_url": None, "merged": False, "sha": None, "pr_open": False}
     if not gate.ok:
         raise TaskFailed(f"gates still failing after {attempts.count} attempt(s)")
 
@@ -173,6 +178,7 @@ class _Attempts:
     def __init__(self, run: RunV2, task: Task, engine: CodeEngine, info: CodebaseInfo, base: str):
         self.run, self.task, self.engine, self.info, self.base = run, task, engine, info, base
         self.count = 0
+        self.nothing_to_do = False
 
     def code_until_green(self, feedback: str, max_attempts: int) -> GateResult:
         """`feedback` is the reason for this round (empty, or the review); gate output is added per fix."""
@@ -194,6 +200,9 @@ class _Attempts:
 
             gate = run_gates(run, task, self.info, self.base)
             if gate.ok:
+                return gate
+            if gate.summary == "no changes" and edit.ok and not feedback:
+                self.nothing_to_do = True  # the coder ran fine and found nothing to change: earlier tasks did it
                 return gate
             frozen = (f"Your changes to these existing test files were reverted (they are read-only): "
                       f"{', '.join(reverted)}. Put new tests in a new test file." if reverted else "")

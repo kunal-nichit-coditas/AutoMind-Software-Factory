@@ -230,3 +230,14 @@ def test_review_rework_gets_two_attempts(tmp_path):
     engine = FakeEngine({"T01": [GOOD_EDIT, no_test_change, no_test_change, no_test_change]})
     status = run_task(run, make_task(), engine, make_info(), run.integration_branch, None)
     assert status == "failed" and len(engine.calls) == 1 + 2
+
+
+def test_task_with_nothing_left_to_change_is_done_without_a_commit(tmp_path):
+    run, repo, _ = make_run(tmp_path)
+    before = head(repo, run.integration_branch)
+    engine = FakeEngine({"T01": [{}]})  # the coder runs fine and changes nothing: earlier work covered it
+    status = run_task(run, make_task(), engine, make_info(), run.integration_branch, None)
+    assert status == "done" and len(engine.calls) == 1
+    assert "no changes needed" in decisions(repo)
+    assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == run.integration_branch
+    assert head(repo, run.integration_branch) == before
