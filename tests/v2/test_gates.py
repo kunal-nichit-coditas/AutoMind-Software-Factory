@@ -224,3 +224,13 @@ def test_package_json_change_reinstalls_and_lockfile_stays(tmp_path):
     assert result.ok, result.output
     assert (repo / "installed.flag").is_file() and (repo / "pnpm-lock.yaml").is_file()
     assert "package.json changed → reinstalled (ok)" in decisions(repo)
+
+
+def test_schema_change_reruns_the_database_steps(tmp_path):
+    from v2.stations.gates import SCHEMA_PATH, _db_steps
+    assert _db_steps("pnpm install --frozen-lockfile && docker compose up -d --wait && pnpm run db:reset") == \
+        "docker compose up -d --wait && pnpm run db:reset"
+    assert _db_steps("pnpm install") == "" and _db_steps("pnpm install && docker compose up -d --wait") == ""
+    for path in ("apps/api/src/db/schema.ts", "apps/api/drizzle/0003_add.sql", "packages/db/migrations/x.ts"):
+        assert SCHEMA_PATH.search(path), path
+    assert not SCHEMA_PATH.search("apps/web/src/pages/Counter.tsx")

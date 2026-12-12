@@ -81,6 +81,15 @@ def _tail(text: str) -> str:
 LOCKFILES = ("package-lock.json", "yarn.lock", "pnpm-lock.yaml")
 
 
+SCHEMA_PATH = re.compile(r"(^|/)(drizzle|migrations?|db|schema)(/|\.|$)|schema\.[jt]s$|\.sql$", re.I)
+
+
+def _db_steps(install: str) -> str:
+    """The database part of the install command (`docker compose up ... && <tool> run db:...`), or ""."""
+    start = install.find("docker compose")
+    return install[start:] if start != -1 and " run db:" in install[start:] else ""
+
+
 def _unfrozen(install: str) -> str:
     """The install command allowed to update the lockfile (a task added a dependency)."""
     return install.replace(" --frozen-lockfile", "").replace("npm ci", "npm install").replace(" --immutable", "")
@@ -114,6 +123,13 @@ def run_gates(run: RunV2, task: Task, info: CodebaseInfo, base: str) -> GateResu
         run.log.emit("decision", text=f"{task.id}: package.json changed → reinstalled ({'ok' if res.ok else 'FAILED'})")
         if not res.ok:
             problems.append(f"Install failed after the package.json change (`{install}`):\n{_tail(res.output)}")
+    db_steps = _db_steps(info.commands.get("install", ""))
+    if db_steps and not manifest_changed and any(SCHEMA_PATH.search(p) for p in changed):
+        res = run_cmd(db_steps, run.repo, run.settings.timeouts.install_s)  # migrate / reset before the tests
+        run.log.emit("decision", text=f"{task.id}: database schema or migration changed → `{db_steps}` "
+                                      f"({'ok' if res.ok else 'FAILED'})")
+        if not res.ok:
+            problems.append(f"Database step failed after the schema change (`{db_steps}`):\n{_tail(res.output)}")
     if result.protected_touched:
         problems.append("These paths are protected and were reverted; do not edit them: "
                         + ", ".join(result.protected_touched))
