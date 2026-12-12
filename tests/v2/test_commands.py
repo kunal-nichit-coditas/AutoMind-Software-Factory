@@ -262,3 +262,10 @@ def test_vitest_counts_with_colour_codes():
     out = ("\x1b[2m Test Files \x1b[22m \x1b[1m\x1b[32m1 passed\x1b[39m\x1b[22m\x1b[90m (1)\x1b[39m\n"
            "\x1b[2m      Tests \x1b[22m \x1b[1m\x1b[31m1 failed\x1b[39m\x1b[22m | \x1b[1m\x1b[32m2 passed\x1b[39m\x1b[22m (3)\n")
     assert parse_test_counts(out) == (2, 1)
+
+
+def test_vitest_counts_summed_across_pnpm_workspace_packages():
+    from v2.commands import parse_test_counts
+    out = ("apps/api test:  \x1b[2m      Tests \x1b[22m \x1b[1m\x1b[32m2 passed\x1b[39m\x1b[22m (2)\n"
+           "apps/web test:       Tests  1 failed | 3 passed (4)\n")
+    assert parse_test_counts(out) == (5, 1)
