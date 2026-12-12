@@ -136,9 +136,9 @@ def test_scout_records_standards_and_baseline_violations(tmp_path):
     run = RunV2.create(repo, settings_for(folder), {"scout": llm}, echo=False, run_id="S")
     info = scout(run, None, "Add login")
     assert info.standards == ["potato-auth", "sunset-ui"]
-    saved = json.loads((repo / ".factory/codebase.json").read_text(encoding="utf-8"))
+    saved = json.loads((repo / "factory-logs/codebase.json").read_text(encoding="utf-8"))
     assert saved["standards"] == ["potato-auth", "sunset-ui"]
-    notes = (repo / ".factory/01-codebase.md").read_text(encoding="utf-8")
+    notes = (repo / "factory-logs/01-codebase.md").read_text(encoding="utf-8")
     assert "## Project standards" in notes and "keycloak-js" in notes and "already" in notes
     assert "potato.coditas.org" in notes  # required text reported (as missing)
 
@@ -354,7 +354,7 @@ def test_default_run_id_has_seconds_and_is_unique(tmp_path, monkeypatch):
     git(["branch", first.integration_branch], repo)
     second = RunV2.create(repo, Settings(), {}, echo=False)
     assert second.run_id == f"{first.run_id}-2"
-    (repo / ".factory/runs" / second.run_id).mkdir(parents=True)
+    (repo / "factory-logs/runs" / second.run_id).mkdir(parents=True)
     third = RunV2.create(repo, Settings(), {}, echo=False)
     assert third.run_id == f"{first.run_id}-3"
 

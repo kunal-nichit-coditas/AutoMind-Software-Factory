@@ -1,4 +1,4 @@
-"""Deliver station: write `.factory/REPORT.md`, commit the factory's record, open the final PR.
+"""Deliver station: write `factory-logs/REPORT.md`, commit the factory's record, open the final PR.
 
 The report is built from the event log (the single source of truth): tokens per role, change
 requests, human inputs and PR links all come from events, so it matches what the dashboard showed.
@@ -17,10 +17,29 @@ from v2.standards import report_section
 from v2.stations.accept import AcceptResult, ac_lines
 from v2.tasks import Task
 
-EVENT_LOG = ".factory/events.jsonl"  # the live log: never tracked
-REPORTS_LOG = ".factory/reports.jsonl"  # appended by the reporter thread at any time: never tracked either
+EVENT_LOG = "factory-logs/events.jsonl"  # the live log: never tracked
+REPORTS_LOG = "factory-logs/reports.jsonl"  # appended by the reporter thread at any time: never tracked either
 LIVE_FILES = [EVENT_LOG, REPORTS_LOG]
 PR_BODY_CHARS = 60_000  # GitHub refuses bodies over 65 536 characters
+FACTORY_INTRO = """# FACTORY.md
+
+This repository was changed by **AutoMind**, an autonomous software factory, without a person writing code.
+
+**How it works.** Scout reads the codebase and runs the existing tests (the baseline) → Spec turns the problem
+into numbered acceptance criteria and records its assumptions → Plan splits the work into small tasks → for each
+task: Aider writes the code, deterministic gates check it (lint, typecheck/build, tests vs the baseline, frozen
+existing tests, protected files), a second model reviews the diff, and the task is merged into the default branch
+and pushed → new GitHub issues are picked up as change requests and replanned → Accept checks every criterion
+against the whole change → this report.
+
+**How it tested its own work.** Every task passes the project's own test suite (no new failures against the
+baseline, existing tests may not be edited or deleted), plus a separate reviewer model before it is merged; Accept
+re-runs everything at the end. **Decisions** (assumptions, retries, provider switches, skipped work) are listed
+below and in full in `factory-logs/` (events, prompts and replies of every model call, reviews, Aider logs).
+
+---
+
+"""
 DELIVERS_CODE = ("DONE", "PARTIAL")  # only these statuses bring the work into the default branch
 
 
@@ -128,13 +147,17 @@ def build_report(run: RunV2, status: str, problem: str, spec: str, tasks: list[T
 
 def deliver(run: RunV2, status: str, problem: str, spec: str, tasks: list[Task],
             acceptance: AcceptResult | None, default: str, github: GitHub | None) -> str:
-    """Write the report, commit `.factory/` with a snapshot of the event log, open the final PR.
+    """Write the report, commit `factory-logs/` with a snapshot of the event log, open the final PR.
 
     Always ends on the default branch, so the next run starts from it. Returns the status.
     """
     run.log.emit("stage", name="deliver")
-    commits = commit_count(run.repo, default)
-    run.save("REPORT.md", build_report(run, status, problem, spec, tasks, acceptance, commits))
+    base = getattr(run, "base_sha", None)
+    commits = (int(git(["rev-list", "--count", f"{base}..HEAD"], run.repo, check=False) or 0)
+               if base else commit_count(run.repo, default))
+    report = build_report(run, status, problem, spec, tasks, acceptance, commits)
+    run.save("REPORT.md", report)
+    (run.repo / "FACTORY.md").write_text(FACTORY_INTRO + report, encoding="utf-8", newline="\n")
     run.log.emit("run_finished", status=status)
 
     # The live logs are never tracked (they keep growing); the run's record is a copy of them.
@@ -142,7 +165,7 @@ def deliver(run: RunV2, status: str, problem: str, spec: str, tasks: list[Task],
         live = run.factory_dir / name
         if live.is_file():
             run.save(f"runs/{run.run_id}/{name}", live.read_text(encoding="utf-8", errors="replace"))
-    commit_paths(run.repo, [".factory"], "chore(factory): run report")
+    commit_paths(run.repo, ["factory-logs", "FACTORY.md"], "chore(factory): run report")
     outcome = _final_pr(run, status, default, github)
     git(["checkout", default], run.repo, check=False)
 
@@ -185,6 +208,15 @@ def _final_pr(run: RunV2, status: str, default: str, github: GitHub | None) -> d
     """Integration branch → default branch: merged when `merge_final`, else a PR left open. Never raises."""
     if status not in DELIVERS_CODE:
         return None
+    if run.integration_branch == default:  # tasks were merged into the default branch as they finished
+        try:
+            if git(["remote", "get-url", "origin"], run.repo, check=False):
+                git(["push", "origin", default], run.repo)
+            return {"mode": "direct", "pr_url": None, "merged": True,
+                    "sha": git(["rev-parse", "HEAD"], run.repo), "pr_open": False}
+        except GitError as exc:
+            return {"mode": "direct", "pr_url": None, "merged": True, "sha": None, "pr_open": False,
+                    "error": f"push failed: {str(exc)[-200:]}"}
     title = f"AutoMind run {run.run_id}: {status}"
     body = (run.factory_dir / "REPORT.md").read_text(encoding="utf-8")[:PR_BODY_CHARS]
     try:

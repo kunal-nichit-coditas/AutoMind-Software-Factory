@@ -1,4 +1,4 @@
-"""The change-request inbox: `.factory/inbox/CR-<n>.md` files, fed by the dashboard, the CLI, dropped files or a URL."""
+"""The change-request inbox: `factory-logs/inbox/CR-<n>.md` files, fed by the dashboard, the CLI, dropped files or a URL."""
 import json
 import os
 import re
@@ -12,6 +12,7 @@ from v2.runctx2 import RunV2
 
 CR_FILE = re.compile(r"^CR-(\d+)\.md$")
 POLL_URL_EVERY_S = 30
+POLL_ISSUES_EVERY_S = 60  # new GitHub issues on the repo are new stories (change requests)
 POLL_URL_TIMEOUT_S = 10
 URL_BODY_CHARS = 20_000
 DROPPED_FILE_MIN_AGE_S = 2  # a file touched more recently may still be half written
@@ -49,8 +50,8 @@ def _link_new(inbox: Path, text: str, first_number: int) -> str:
 
 
 def submit_to_repo(repo: Path, text: str) -> str:
-    """Drop a change request into `<repo>/.factory/inbox/` from another process; returns its `CR-<n>` id."""
-    inbox = Path(repo) / ".factory" / "inbox"
+    """Drop a change request into `<repo>/factory-logs/inbox/` from another process; returns its `CR-<n>` id."""
+    inbox = Path(repo) / "factory-logs" / "inbox"
     inbox.mkdir(parents=True, exist_ok=True)
     return _link_new(inbox, text, _next_number(inbox, ChangeInbox.read_processed(inbox)))
 
@@ -68,6 +69,8 @@ class ChangeInbox:
         self._last_url_poll = float("-inf")
         self._last_url_body = ""
         self._last_url_error = ""
+        self._last_issue_poll = float("-inf")
+        self._started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())  # only issues opened after this
 
     @staticmethod
     def read_processed(inbox: Path) -> list[str]:
@@ -93,6 +96,7 @@ class ChangeInbox:
         with self._lock:
             self._adopt_dropped_files()
             self._poll_url()
+            self._poll_github_issues()
             done = set(self.read_processed(self.dir))
             found = []
             for path in self.dir.iterdir():
@@ -147,6 +151,36 @@ class ChangeInbox:
         if body and body != self._last_url_body:
             self._last_url_body = body
             self._store(body, "url")
+
+    def _poll_github_issues(self) -> None:
+        """GitHub issues opened on the repo after the run started become change requests (once each)."""
+        now = self.run.clock()
+        if now - self._last_issue_poll < POLL_ISSUES_EVERY_S:
+            return
+        self._last_issue_poll = now
+        seen_file = self.dir / "github-issues.json"
+        try:
+            seen = set(json.loads(seen_file.read_text(encoding="utf-8"))) if seen_file.is_file() else set()
+        except ValueError:
+            seen = set()
+        try:
+            import subprocess
+            out = subprocess.run(["gh", "issue", "list", "--state", "open", "--limit", "50",
+                                  "--json", "number,title,body,createdAt"], cwd=self.run.repo, capture_output=True,
+                                 text=True, encoding="utf-8", errors="replace", timeout=30, stdin=subprocess.DEVNULL)
+            if out.returncode != 0:
+                return  # not a GitHub repo, gh missing or not logged in: nothing to pick up
+            issues = json.loads(out.stdout or "[]")
+        except Exception:
+            return  # never stop the run over this
+        for issue in sorted(issues, key=lambda i: i.get("number", 0)):
+            number = issue.get("number")
+            if number in seen or str(issue.get("createdAt", "")) < self._started_at:
+                continue
+            seen.add(number)
+            text = f"GitHub issue #{number}: {issue.get('title', '').strip()}\n\n{(issue.get('body') or '').strip()}"
+            self._store(text[:URL_BODY_CHARS], "github")
+        seen_file.write_text(json.dumps(sorted(seen)), encoding="utf-8", newline="\n")
 
     @staticmethod
     def _fetch(url: str) -> str:

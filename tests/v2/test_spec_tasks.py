@@ -31,16 +31,16 @@ def task_json(**over):
 
 
 def events(repo):
-    lines = (repo / ".factory/events.jsonl").read_text(encoding="utf-8").splitlines()
+    lines = (repo / "factory-logs/events.jsonl").read_text(encoding="utf-8").splitlines()
     return [json.loads(line) for line in lines]
 
 
 def test_make_spec_saves_and_uses_notes(tmp_path):
     run, llm, repo = make_run(tmp_path, {"spec": [SPEC]})
-    (repo / ".factory").mkdir(exist_ok=True)
-    (repo / ".factory/01-codebase.md").write_text("MODULE-NOTES", encoding="utf-8")
+    (repo / "factory-logs").mkdir(exist_ok=True)
+    (repo / "factory-logs/01-codebase.md").write_text("MODULE-NOTES", encoding="utf-8")
     assert make_spec(run, "add mul", info()) == SPEC
-    assert (repo / ".factory/02-spec.md").read_text(encoding="utf-8") == SPEC
+    assert (repo / "factory-logs/02-spec.md").read_text(encoding="utf-8") == SPEC
     prompt = llm.calls[0][1]
     assert "add mul" in prompt and "MODULE-NOTES" in prompt and "python -m pytest -q" in prompt
     assert any(e["type"] == "stage" and e["name"] == "spec" for e in events(repo))
@@ -57,8 +57,8 @@ def test_tasks_valid_json(tmp_path):
     run, llm, repo = make_run(tmp_path, {"plan": [json.dumps([task_json()])]})
     tasks = make_tasks(run, SPEC, info())
     assert [t.id for t in tasks] == ["T01"] and tasks[0].depends_on == []
-    assert json.loads((repo / ".factory/tasks.json").read_text(encoding="utf-8"))[0]["title"] == "Add mul"
-    assert "| T01 |" in (repo / ".factory/tasks.md").read_text(encoding="utf-8")
+    assert json.loads((repo / "factory-logs/tasks.json").read_text(encoding="utf-8"))[0]["title"] == "Add mul"
+    assert "| T01 |" in (repo / "factory-logs/tasks.md").read_text(encoding="utf-8")
     assert load_tasks(run) == tasks
 
 
@@ -85,7 +85,7 @@ def test_tasks_repair_succeeds(tmp_path):
 
 
 def test_tasks_path_validation(tmp_path):
-    bad = task_json(files_to_edit=["../x", ".factory/x", "/abs.py", "calc.py", "new_file.py"],
+    bad = task_json(files_to_edit=["../x", "factory-logs/x", "/abs.py", "calc.py", "new_file.py"],
                     files_to_read=["missing.py", ".git/config", "README.md"])
     run, llm, repo = make_run(tmp_path, {"plan": [json.dumps([bad])]})
     task = make_tasks(run, SPEC, info())[0]
@@ -105,7 +105,7 @@ def test_save_load_roundtrip(tmp_path):
 
 
 def test_dot_paths_dropped_and_case_insensitive(tmp_path):
-    bad = task_json(files_to_edit=[".", "./", ".Factory/x", ".GIT/y", "calc.py"])
+    bad = task_json(files_to_edit=[".", "./", "Factory-Logs/x", ".GIT/y", "calc.py"])
     run, llm, repo = make_run(tmp_path, {"plan": [json.dumps([bad])]})
     assert make_tasks(run, SPEC, info())[0].files_to_edit == ["calc.py"]
 

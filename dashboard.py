@@ -9,7 +9,7 @@ blocks on `self._answers` until the page posts to `/api/checkpoint`.
     GET  /setup, /live        the setup page / the live page (`automind.py ui`)
     GET  /api/state           {running, replay, approve_spec, default_request}
     GET  /api/events?since=N  {"events": [...], "run": <run number>}   ("run" only once a run exists)
-    GET  /api/file?path=REL   {path, content} from the current run folder (v2: `<repo>/.factory/`; path checked)
+    GET  /api/file?path=REL   {path, content} from the current run folder (v2: `<repo>/factory-logs/`; path checked)
     GET  /api/metrics         the run's progress numbers (v2), {} before a run
     POST /api/start           {request}            -> 202, or 409 while a run is in progress
     POST /api/checkpoint      {decision, feedback} -> 200, answers the waiting question
@@ -79,7 +79,7 @@ class Dashboard:
             self.log, self.run_dir = run.log, run.run_dir
 
     def attach_v2(self, run) -> None:
-        """Point the dashboard at a v2 run (`RunV2`): its log, and files from `<repo>/.factory/`."""
+        """Point the dashboard at a v2 run (`RunV2`): its log, and files from `<repo>/factory-logs/`."""
         with self._lock:
             self.log, self.run_dir = run.log, run.factory_dir
 

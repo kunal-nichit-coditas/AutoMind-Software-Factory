@@ -36,7 +36,7 @@ def _prompt(task: Task, diff: str, info: CodebaseInfo, gate_summary: str, standa
 
 
 def review_task(run: RunV2, task: Task, diff: str, info: CodebaseInfo, gate_summary: str = "") -> tuple[str, str]:
-    """Return (verdict, review text) and save it as `.factory/reviews/<task>-<n>.md`.
+    """Return (verdict, review text) and save it as `factory-logs/reviews/<task>-<n>.md`.
 
     A reply without a verdict line counts as CHANGES_REQUESTED.
     """

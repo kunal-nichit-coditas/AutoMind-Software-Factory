@@ -16,7 +16,7 @@ def test_review_task_approves_and_saves(tmp_path):
     run, repo, reviewer = make_run(tmp_path, {"review": ["Looks right.\nVERDICT: APPROVE"]})
     verdict, text = review_task(run, make_task(), DIFF, make_info())
     assert verdict == "APPROVE" and "Looks right." in text
-    saved = (repo / ".factory/reviews/T01-1.md").read_text(encoding="utf-8")
+    saved = (repo / "factory-logs/reviews/T01-1.md").read_text(encoding="utf-8")
     assert "VERDICT: APPROVE" in saved
     prompt = reviewer.calls[0][1]
     assert "Add a mul(a, b) function." in prompt and "AC1: mul(2, 3) == 6" in prompt
@@ -28,7 +28,7 @@ def test_review_numbers_rounds_and_defaults_to_changes(tmp_path):
     review_task(run, make_task(), DIFF, make_info())
     verdict, _ = review_task(run, make_task(), DIFF, make_info())
     assert verdict == "CHANGES_REQUESTED"
-    assert (repo / ".factory/reviews/T01-2.md").exists()
+    assert (repo / "factory-logs/reviews/T01-2.md").exists()
     assert "no verdict" in decisions(repo)
 
 

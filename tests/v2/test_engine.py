@@ -44,7 +44,7 @@ def make_run(repo, settings=None):
 
 
 def events(repo):
-    lines = (repo / ".factory/events.jsonl").read_text(encoding="utf-8").splitlines()
+    lines = (repo / "factory-logs/events.jsonl").read_text(encoding="utf-8").splitlines()
     return [json.loads(line) for line in lines]
 
 
@@ -63,12 +63,12 @@ def test_aider_command_flags_and_files():
     for flag in ("--input-history-file", "--chat-history-file", "--llm-history-file", "--env-file",
                  "--no-restore-chat-history", "--no-detect-urls", "--no-suggest-shell-commands"):
         assert flag in cmd
-    assert ("--read", "test_calc.py") in pairs and ("--read", ".factory/01-codebase.md") in pairs
+    assert ("--read", "test_calc.py") in pairs and ("--read", "factory-logs/01-codebase.md") in pairs
 
 
 def test_codebase_notes_skipped_when_missing(tmp_path):
     eng = AiderEngine(make_settings(), StubProxy())
-    assert ".factory/01-codebase.md" not in eng.aider_command(make_task(), "m", tmp_path)
+    assert "factory-logs/01-codebase.md" not in eng.aider_command(make_task(), "m", tmp_path)
 
 
 def test_env_is_scrubbed(monkeypatch):
@@ -116,11 +116,11 @@ def test_edit_runs_subprocess_and_saves_files(tmp_path, monkeypatch):
     assert r1.ok and r1.changed_files == ["created.py"] and r1.log == "aider output"
     args, cwd, timeout, _ = seen[0]
     assert args[0] == "/bin/aider" and cwd == repo and timeout == 600 + 120  # one request + 2 min
-    message = repo / ".factory/aider/T1-1-message.md"
+    message = repo / "factory-logs/aider/T1-1-message.md"
     assert message.read_text(encoding="utf-8") == "instructions one"
     assert args[args.index("--message-file") + 1] == str(message)
-    assert (repo / ".factory/aider/T1-1.log").exists() and (repo / ".factory/aider/T1-2.log").exists()
-    assert (repo / ".factory/aider/T1-2-message.md").read_text(encoding="utf-8") == "instructions two"
+    assert (repo / "factory-logs/aider/T1-1.log").exists() and (repo / "factory-logs/aider/T1-2.log").exists()
+    assert (repo / "factory-logs/aider/T1-2-message.md").read_text(encoding="utf-8") == "instructions two"
 
 
 def test_repo_map_failure_raises(tmp_path, monkeypatch):
@@ -186,7 +186,7 @@ def test_edit_excludes_once_pins_proxy_and_cleans_up(tmp_path, monkeypatch):
     assert not result.ok
     exclude = (repo / ".git/info/exclude").read_text(encoding="utf-8").splitlines()
     assert exclude.count(".aider*") == 1
-    env_text = (repo / ".factory/aider/proxy.env").read_text(encoding="utf-8")
+    env_text = (repo / "factory-logs/aider/proxy.env").read_text(encoding="utf-8")
     assert "OPENAI_API_BASE=http://127.0.0.1:9999/coder/v1" in env_text and "via-proxy" in env_text
     assert not (repo / "placeholder.py").exists()  # empty placeholder removed after failure
     assert not (tmp_path / "escape.py").exists()

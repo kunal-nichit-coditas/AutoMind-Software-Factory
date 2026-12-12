@@ -1,4 +1,4 @@
-"""Plan station (v2): spec + codebase notes -> ordered small tasks in `.factory/tasks.json`."""
+"""Plan station (v2): spec + codebase notes -> ordered small tasks in `factory-logs/tasks.json`."""
 import json
 import re
 from pathlib import PurePosixPath
@@ -41,7 +41,7 @@ def _extract_json_array(text: str) -> list:
 
 
 def _clean_paths(run: RunV2, task_id: str, paths, must_exist: bool) -> list[str]:
-    """Keep relative, in-repo, non-.factory/.git paths (existing ones when `must_exist`)."""
+    """Keep relative, in-repo, non-factory-logs/.git paths (existing ones when `must_exist`)."""
     kept = []
     for raw in paths if isinstance(paths, list) else []:
         text = str(raw).replace("\\", "/")
@@ -54,8 +54,8 @@ def _clean_paths(run: RunV2, task_id: str, paths, must_exist: bool) -> list[str]
             reason = "empty path"
         elif pure.is_absolute() or re.match(r"^[A-Za-z]:", text) or ".." in parts:
             reason = "not a relative path inside the repo"
-        elif first in (".factory", ".git"):
-            reason = "under .factory/ or .git/"
+        elif first in ("factory-logs", ".git"):
+            reason = "under factory-logs/ or .git/"
         elif run.repo.resolve() not in resolved.parents:
             reason = "outside the repo"
         elif must_exist and not resolved.is_file():

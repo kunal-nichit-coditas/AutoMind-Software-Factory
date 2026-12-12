@@ -19,7 +19,7 @@ def make_run(repo, settings=None):
 
 
 def events(repo):
-    lines = (repo / ".factory/events.jsonl").read_text(encoding="utf-8").splitlines()
+    lines = (repo / "factory-logs/events.jsonl").read_text(encoding="utf-8").splitlines()
     return [json.loads(line) for line in lines]
 
 
@@ -31,8 +31,8 @@ def test_scout_python_repo(tmp_path):
     assert info.tests_available and (info.baseline_passed, info.baseline_failed) == (2, 0)
     assert info.baseline_failing == set()
     assert info.languages[".py"] == 2
-    assert (repo / ".factory/01-codebase.md").read_text(encoding="utf-8") == NOTES
-    saved = json.loads((repo / ".factory/codebase.json").read_text(encoding="utf-8"))
+    assert (repo / "factory-logs/01-codebase.md").read_text(encoding="utf-8") == NOTES
+    saved = json.loads((repo / "factory-logs/codebase.json").read_text(encoding="utf-8"))
     assert saved["baseline_passed"] == 2 and saved["baseline_failing"] == []
     prompt = llm.calls[0][1]
     assert "calc.py" in prompt and "test_calc.py" in prompt and "2 passed" in prompt
@@ -56,7 +56,7 @@ def test_scout_without_runnable_tests(tmp_path):
     run, _ = make_run(repo)
     info = scout(run)
     assert not info.tests_available and info.baseline_passed == 0
-    assert (repo / ".factory/01-codebase.md").exists()
+    assert (repo / "factory-logs/01-codebase.md").exists()
     assert any("without tests" in e.get("text", "") for e in events(repo))
 
 

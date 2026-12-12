@@ -56,7 +56,7 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
 
     `on_run_created(run, inbox)` lets the dashboard follow the run and post change requests to it.
     """
-    archive_live_log(Path(repo_dir) / ".factory")  # a rerun starts a fresh live event log
+    archive_live_log(Path(repo_dir) / "factory-logs")  # a rerun starts a fresh live event log
     run = RunV2.create(Path(repo_dir), settings, asks, human=human, echo=echo, run_id=run_id)
     if proxy is not None:
         proxy.log = run.log  # every model call's token usage lands in this run's event log
@@ -69,9 +69,12 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
         if on_run_created is not None:
             on_run_created(run, inbox)
 
-        # --- Phase 1: an integration branch from the default branch; main is never touched -------
+        # --- Phase 1: work straight on the default branch: each finished task is merged into it and
+        # pushed, so the remote main always holds the latest working state (what is judged at a freeze)
         record.default = default_branch(run.repo)
+        run.integration_branch = record.default
         start_branch(run.repo, run.integration_branch, record.default)
+        run.base_sha = git(["rev-parse", "HEAD"], run.repo)  # where this run started (commit count)
         run.save("problem.md", problem)  # the run's input, next to its outputs (replay shows it too)
         # the live logs (events, reports) are never tracked: the reporter thread appends at any moment
         git(["rm", "--cached", "-q", "--ignore-unmatch", *LIVE_FILES], run.repo)
@@ -90,7 +93,7 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
 
         # --- Phase 4: Plan, then put the factory's notes on the integration branch ----------------
         record.tasks = make_tasks(run, record.spec, info)
-        commit_paths(run.repo, [".factory"], "chore(factory): codebase notes, spec and task plan")
+        commit_paths(run.repo, ["factory-logs"], "chore(factory): codebase notes, spec and task plan")
         _notify(reporter)
 
         # --- Phase 5: the tasks, one at a time, change requests checked before each ---------------
@@ -274,7 +277,7 @@ def _notify(reporter) -> None:
 
 
 def _back_to_default(run: RunV2, record: RunRecord) -> None:
-    """After a crash: commit the run's record on its own branch, then check out the default branch.
+    """After a crash: commit the run's record on the run's integration branch, then check out the default branch.
 
     Best effort, never raises. If git still refuses, the exact recovery command is logged instead.
     """
@@ -285,8 +288,8 @@ def _back_to_default(run: RunV2, record: RunRecord) -> None:
         if branch.startswith("automind/task-"):  # the record belongs on the run branch, not the task's
             _to_integration_keeping_factory(run)
             branch = run.integration_branch
-        if branch.startswith("automind/"):  # never commit onto the default branch
-            commit_paths(run.repo, [".factory"], "chore(factory): crashed run record")
+        if branch.startswith("automind/") or branch == run.integration_branch:  # the run's own branch (main today)
+            commit_paths(run.repo, ["factory-logs"], "chore(factory): crashed run record")
         git(["checkout", record.default], run.repo)
     except (GitError, OSError) as error:
         run.log.emit("decision", text=f"could not go back to {record.default} after the crash ({str(error)[-200:]}) "
@@ -297,12 +300,12 @@ def _back_to_default(run: RunV2, record: RunRecord) -> None:
 
 def _to_integration_keeping_factory(run: RunV2) -> None:
     """Leave a crashed task branch for the integration branch: the task's code is dropped, the
-    factory's uncommitted notes (`.factory/`) are carried over."""
-    changed = [p for p in git(["-c", "core.quotepath=false", "diff", "--name-only", "HEAD", "--", ".factory"],
+    factory's uncommitted notes (`factory-logs/`) are carried over."""
+    changed = [p for p in git(["-c", "core.quotepath=false", "diff", "--name-only", "HEAD", "--", "factory-logs"],
                               run.repo, check=False).splitlines() if (run.repo / p).is_file()]
     notes = {p: (run.repo / p).read_bytes() for p in changed}
     git(["checkout", "-f", run.integration_branch], run.repo)
-    clean_worktree(run.repo)  # untracked task files go too; `.factory/` stays
+    clean_worktree(run.repo)  # untracked task files go too; `factory-logs/` stays
     for path, data in notes.items():
         (run.repo / path).parent.mkdir(parents=True, exist_ok=True)
         (run.repo / path).write_bytes(data)

@@ -275,7 +275,7 @@ let events = [];          // every event of the current run, in order
 let runNumber;            // the server's run number; a change means a new run
 let server = {};          // last /api/state answer
 let metrics = {};         // last /api/metrics answer
-let taskList = [];        // .factory/tasks.json (titles, goals, pending tasks)
+let taskList = [];        // factory-logs/tasks.json (titles, goals, pending tasks)
 let taskListKey = null;   // which events the task list was last loaded for
 let selected = null;      // {kind: "stage"|"task"|"file", id}
 let detailsKey = null;    // what the details panel shows (reload only when it changes)
@@ -735,7 +735,7 @@ function drawDetails(s) {
       return b;
     }));
     const [, path, content] = found[detailsTab];
-    $("details-body").replaceChildren(el("p", { className: "note mono", textContent: ".factory/" + path }),
+    $("details-body").replaceChildren(el("p", { className: "note mono", textContent: "factory-logs/" + path }),
       el("pre", { textContent: content }));
   });
 }

@@ -24,7 +24,7 @@ from v2.tasks import Task
 # Test-runner configuration: changing it could switch tests off, so it is protected too.
 TEST_CONFIG = ("pytest.ini", "conftest.py", "setup.cfg", "tox.ini", "jest.config.*", "vitest.config.*", ".mocharc*")
 # The coder may never change these (any of them is allowed when the task lists the path).
-PROTECTED = (".factory/", ".github/", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
+PROTECTED = ("factory-logs/", ".github/", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
              "Cargo.lock", "go.sum", *TEST_CONFIG)
 # Caches and reports that running tests or lint leaves behind; never part of a task's change.
 TOOL_CACHES = ["__pycache__/", "*.pyc", ".pytest_cache/", ".ruff_cache/", ".mypy_cache/", "node_modules/",

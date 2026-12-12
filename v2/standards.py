@@ -209,7 +209,7 @@ def enforced(standards: list[Standard], advisory: dict[str, list[str]]) -> list[
 # ------------------------------------------------------------------ scanning the repo
 
 def _scannable(files: list[str]) -> list[str]:
-    return [f for f in files if not f.startswith(".factory/") and not LOCKFILE.search(f)][:MAX_SCAN_FILES]
+    return [f for f in files if not f.startswith("factory-logs/") and not LOCKFILE.search(f)][:MAX_SCAN_FILES]
 
 
 def _texts(repo: Path, files: list[str]):

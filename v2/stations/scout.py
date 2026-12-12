@@ -1,7 +1,7 @@
 """Scout station: read the codebase before touching it.
 
 Deterministic part first (file tree, languages, manifests, commands, a baseline test run),
-then one LLM call that turns those facts into `.factory/01-codebase.md`.
+then one LLM call that turns those facts into `factory-logs/01-codebase.md`.
 """
 from __future__ import annotations
 

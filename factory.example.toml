@@ -106,7 +106,7 @@ poll_url = ""
 
 [git]
 merge_final = true
-use_github_prs = true
+use_github_prs = false   # tasks are merged into main locally with the factory's own git name, then pushed
 
 # Project standards (see standards/README.md); dir is relative to the factory folder.
 [standards]

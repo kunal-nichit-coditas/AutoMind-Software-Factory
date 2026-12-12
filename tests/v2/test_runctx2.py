@@ -15,9 +15,9 @@ def make(tmp_path, asks=None, human=None, **kw):
 def test_create_makes_folders_and_event(tmp_path):
     run = make(tmp_path, run_id="X1")
     for d in ("llm-calls", "inbox", "changes"):
-        assert (tmp_path / ".factory" / d).is_dir()
-    assert not (tmp_path / ".factory" / ".gitignore").exists()
-    ev = json.loads((tmp_path / ".factory" / "events.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        assert (tmp_path / "factory-logs" / d).is_dir()
+    assert not (tmp_path / "factory-logs" / ".gitignore").exists()
+    ev = json.loads((tmp_path / "factory-logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert (ev["type"], ev["mode"], ev["run_id"]) == ("run_started", "v2", "X1")
     assert run.integration_branch == "automind/run-X1"
 
@@ -25,7 +25,7 @@ def test_create_makes_folders_and_event(tmp_path):
 def test_call_saves_transcript_and_unknown_role(tmp_path):
     run = make(tmp_path)
     assert run.call("coder", "scout", "sys", "prm") == "reply"
-    text = (tmp_path / ".factory/llm-calls/01-scout.md").read_text(encoding="utf-8")
+    text = (tmp_path / "factory-logs/llm-calls/01-scout.md").read_text(encoding="utf-8")
     assert "sys" in text and "prm" in text and "reply" in text
     with pytest.raises(KeyError, match="reviewer"):
         run.call("reviewer", "x", "s", "p")
@@ -53,7 +53,7 @@ def test_rate_limit_retries_visibly(tmp_path):
 def test_save_and_escape(tmp_path):
     run = make(tmp_path)
     assert run.save("plan/a.md", "hi") == "plan/a.md"
-    assert (tmp_path / ".factory/plan/a.md").read_text(encoding="utf-8") == "hi"
+    assert (tmp_path / "factory-logs/plan/a.md").read_text(encoding="utf-8") == "hi"
     with pytest.raises(ValueError):
         run.save("../evil.txt", "x")
 

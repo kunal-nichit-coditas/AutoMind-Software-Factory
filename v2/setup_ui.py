@@ -107,6 +107,7 @@ class SetupService:
             "providers": [self._provider_view(primary)],
             "fallbacks": [self._provider_view(p) for p in backups],
             "report": {"url": report.url, "team": report.team, "auth_header_set": bool(report.auth_header),
+                       "token_set": self.key_present("FACTORY_TOKEN"),
                        "interval_s": report.interval_s},
             "config_path": str(self.config_path),
             "config_exists": self.config_path.is_file(),

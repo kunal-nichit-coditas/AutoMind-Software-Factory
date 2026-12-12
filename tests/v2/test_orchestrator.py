@@ -71,7 +71,7 @@ def porcelain(repo):
 
 
 def statuses(repo, ref="HEAD"):
-    tasks = json.loads(git(["show", f"{ref}:.factory/tasks.json"], repo))
+    tasks = json.loads(git(["show", f"{ref}:factory-logs/tasks.json"], repo))
     return {t["id"]: t["status"] for t in tasks}
 
 
@@ -87,25 +87,25 @@ def test_done_path_merges_everything_into_main(tmp_path):
     status, repo = go(tmp_path, asks, FakeEngine({"T01": [MUL_EDIT], "T02": [DIV_EDIT]}),
                       github=FakeGitHub(), reporter=reporter, proxy=Proxy)
     assert status == "DONE"
-    assert Proxy.log is not None and Proxy.log.path == repo / ".factory/events.jsonl"  # usage → this run's log
+    assert Proxy.log is not None and Proxy.log.path == repo / "factory-logs/events.jsonl"  # usage → this run's log
     assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == "main"
     assert porcelain(repo) == ""
     assert "def div" in (repo / "calc.py").read_text(encoding="utf-8")
     log = git(["log", "--format=%s", "main"], repo).splitlines()
     assert log.index("chore(factory): run report") < log.index("feat(task-02): Add div")
     assert log.index("feat(task-01): Add mul") < log.index("chore(factory): codebase notes, spec and task plan")
-    for path in (".factory/REPORT.md", ".factory/runs/T/events.jsonl", ".factory/02-spec.md", ".factory/tasks.json"):
+    for path in ("factory-logs/REPORT.md", "factory-logs/runs/T/events.jsonl", "factory-logs/02-spec.md", "factory-logs/tasks.json"):
         assert git(["ls-files", path], repo) == path
-    assert git(["ls-files", ".factory/events.jsonl"], repo) == ""  # the live log is never tracked
-    snapshot = (repo / ".factory/runs/T/events.jsonl").read_text(encoding="utf-8")
+    assert git(["ls-files", "factory-logs/events.jsonl"], repo) == ""  # the live log is never tracked
+    snapshot = (repo / "factory-logs/runs/T/events.jsonl").read_text(encoding="utf-8")
     assert '"run_finished"' in snapshot
     assert statuses(repo, "main") == {"T01": "done", "T02": "done"}
-    report = (repo / ".factory/REPORT.md").read_text(encoding="utf-8")
+    report = (repo / "factory-logs/REPORT.md").read_text(encoding="utf-8")
     for part in ("DONE", "| AC1 | yes |", "| AC2 | yes |", "| T02 | Add div | done |", "Tokens", "passed"):
         assert part in report, part
     assert events(repo, "run_finished")[-1]["status"] == "DONE"
     final = [e for e in events(repo, "pr") if e["id"] == "final"]
-    assert final and final[0]["merged"] and final[0]["url"].startswith("https://github.com/fake")
+    assert final and final[0]["merged"] and final[0]["mode"] == "direct"  # tasks merged into main as they finished
     assert reporter.calls[0] == "start" and reporter.calls[-1] == "stop" and "notify" in reporter.calls
     stages = [e["name"] for e in events(repo, "stage")]
     assert stages[:3] == ["scout", "spec", "plan"] and "accept" in stages and stages[-1] == "deliver"
@@ -125,7 +125,7 @@ def test_failed_task_gives_partial_and_skips_its_dependents(tmp_path):
     assert final["T04"] == "failed"  # the one follow-up task for AC2
     assert "T03: depends on T02, which was failed → skipped" in decisions(repo)
     assert "follow-up task(s) ['T04']" in decisions(repo)
-    report = (repo / ".factory/REPORT.md").read_text(encoding="utf-8")
+    report = (repo / "factory-logs/REPORT.md").read_text(encoding="utf-8")
     assert "| AC2 | NO |" in report and "PARTIAL" in report
 
 
@@ -146,20 +146,19 @@ def test_change_request_between_tasks_is_applied(tmp_path):
     assert statuses(repo, "main") == {"T01": "done", "T02": "done"}
     assert [e["id"] for e in events(repo, "change_request_applied")] == ["CR-1"]
     assert "def div" in (repo / "calc.py").read_text(encoding="utf-8")
-    assert "CR-1" in (repo / ".factory/REPORT.md").read_text(encoding="utf-8")
+    assert "CR-1" in (repo / "factory-logs/REPORT.md").read_text(encoding="utf-8")
 
 
 def test_deadline_zero_delivers_right_after_planning(tmp_path):
     llm, asks = fake()  # no "accept" reply: Accept must not even be called
     status, repo = go(tmp_path, asks, FakeEngine({}), settings=Settings(limits=Limits(deadline_minutes=0)))
     assert status == "FAILED"
-    assert set(statuses(repo, "automind/run-T").values()) == {"skipped"}
+    assert set(statuses(repo, "main").values()) == {"skipped"}
     assert "deadline passed → no more tasks are started" in decisions(repo)
-    assert "FAILED" in git(["show", "automind/run-T:.factory/REPORT.md"], repo)
+    assert "FAILED" in git(["show", "main:factory-logs/REPORT.md"], repo)
     assert events(repo, "run_finished")[-1]["status"] == "FAILED"
-    assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == "main"  # back home, nothing merged into it
-    assert "chore(factory): run report" not in git(["log", "--format=%s", "main"], repo)
-    assert "chore(factory): run report" in git(["log", "--format=%s", "automind/run-T"], repo)
+    assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == "main"
+    assert "chore(factory): run report" in git(["log", "--format=%s", "main"], repo)
     assert porcelain(repo) == ""
 
 
@@ -172,7 +171,7 @@ def test_crash_writes_report_and_reraises(tmp_path):
     assert events(repo, "run_finished")[-1]["status"] == "CRASHED"
     assert "run crashed: AssertionError" in decisions(repo)
     # the crash record is committed on the run branch, then main is checked out again
-    assert "CRASHED" in git(["show", "automind/run-T:.factory/REPORT.md"], repo)
+    assert "CRASHED" in git(["show", "main:factory-logs/REPORT.md"], repo)
     assert reporter.calls[-1] == "stop"
     assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == "main"
 
@@ -188,7 +187,7 @@ def test_keyboard_interrupt_is_logged_as_crashed(tmp_path):
     with pytest.raises(KeyboardInterrupt):
         go(tmp_path, asks, InterruptedEngine({}), repo=repo)
     assert events(repo, "run_finished")[-1]["status"] == "CRASHED"
-    assert "CRASHED" in git(["show", "automind/run-T:.factory/REPORT.md"], repo)
+    assert "CRASHED" in git(["show", "main:factory-logs/REPORT.md"], repo)
 
 
 def test_two_runs_on_the_same_repo_both_finish(tmp_path):
@@ -208,7 +207,7 @@ def test_two_runs_on_the_same_repo_both_finish(tmp_path):
     live = [e for e in events(repo) if e["type"] == "run_started"]
     assert [e["run_id"] for e in live] == ["R2"] and events(repo)[0]["i"] == 0  # a fresh live log
     for run_id in ("R1", "R2"):
-        assert git(["ls-files", f".factory/runs/{run_id}/events.jsonl"], repo)
+        assert git(["ls-files", f"factory-logs/runs/{run_id}/events.jsonl"], repo)
 
 
 def test_failed_follow_up_passes_and_run_is_done(tmp_path):
@@ -218,27 +217,23 @@ def test_failed_follow_up_passes_and_run_is_done(tmp_path):
     engine = FakeEngine({"T01": [MUL_EDIT], "T02": [DIV_EDIT]})
     status, repo = go(tmp_path, asks, engine)
     assert status == "DONE"
-    follow_up = json.loads(git(["show", "main:.factory/tasks.json"], repo))[1]
+    follow_up = json.loads(git(["show", "main:factory-logs/tasks.json"], repo))[1]
     assert follow_up["id"] == "T02" and follow_up["status"] == "done"
     assert follow_up["files_to_edit"] == ["calc.py", "test_mul.py"] and follow_up["files_to_read"] == []
     assert follow_up["acs"] == ["AC2"] and "div(6, 3) returns 2" in follow_up["goal"]
     assert "div missing" in engine.calls[-1][1]
 
 
-def test_merge_final_off_leaves_the_final_pr_open(tmp_path):
+def test_work_lands_on_main_directly_without_a_final_pr(tmp_path):
     llm, asks = fake(accept=['{"AC1": true, "AC2": true}'])
-    settings = Settings()
-    settings.git.merge_final = False
     github = FakeGitHub()
-    status, repo = go(tmp_path, asks, FakeEngine({"T01": [MUL_EDIT], "T02": [DIV_EDIT]}), settings=settings,
-                      github=github)
+    status, repo = go(tmp_path, asks, FakeEngine({"T01": [MUL_EDIT], "T02": [DIV_EDIT]}), github=github)
     assert status == "DONE"
     final = [e for e in events(repo, "pr") if e["id"] == "final"][0]
-    assert final["pr_open"] and not final["merged"] and final["url"]
-    assert ("open_pr", "automind/run-T", "main") == next(c for c in github.calls if c[0] == "open_pr"
-                                                          and c[1] == "automind/run-T")[:3]
+    assert final["mode"] == "direct" and final["merged"] and not final["pr_open"]
+    assert not [c for c in github.calls if c[0] == "open_pr" and c[2] == "main" and c[1].startswith("automind/run")]
     assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == "main"
-    assert "def mul" not in git(["show", "main:calc.py"], repo)
+    assert "def mul" in git(["show", "main:calc.py"], repo)
 
 
 def test_two_crashes_in_a_row_stop_the_run(tmp_path):
@@ -251,7 +246,7 @@ def test_two_crashes_in_a_row_stop_the_run(tmp_path):
 
     status, repo = go(tmp_path, asks, CrashingEngine({}))
     assert status == "FAILED"
-    assert statuses(repo, "automind/run-T") == {"T01": "failed", "T02": "failed", "T03": "skipped"}
+    assert statuses(repo, "main") == {"T01": "failed", "T02": "failed", "T03": "skipped"}
     assert "stopping: repeated crashes → no more tasks are started" in decisions(repo)
 
 
@@ -268,7 +263,7 @@ def test_blocker_with_human_answers_then_blocked(tmp_path):
     assert status == "BLOCKED"
     assert [e["question"] for e in events(repo, "human_input")] == ["q1?", "q2?"]
     assert events(repo, "run_finished")[-1]["status"] == "BLOCKED"
-    report = git(["show", "automind/run-T:.factory/REPORT.md"], repo)
+    report = git(["show", "main:factory-logs/REPORT.md"], repo)
     assert "BLOCKED" in report and "q1?" in report
 
 
@@ -301,7 +296,7 @@ def test_cli_fake_run_reaches_done(tmp_path, monkeypatch, capsys):
     assert automind.main(["run", "--fake", "--config", str(tmp_path / "none.toml")]) == 0
     assert "Final status: DONE" in capsys.readouterr().out
     repo = tmp_path / "workspaces" / "fake-practice" / "pyrepo"
-    assert (repo / ".factory/REPORT.md").exists()
+    assert (repo / "factory-logs/REPORT.md").exists()
     assert automind.main(["run", "--fake", "--config", str(tmp_path / "none.toml")]) == 0  # fresh each time
 
 
@@ -309,7 +304,7 @@ def test_cli_missing_model_config_exits_2_before_touching_the_repo(tmp_path, mon
     repo = make_python_repo(tmp_path)
     assert automind.main(["run", "--repo", str(repo), "--problem", "x", "--config", str(tmp_path / "no.toml")]) == 2
     assert "no.toml" in capsys.readouterr().out
-    assert not (repo / ".factory").exists()
+    assert not (repo / "factory-logs").exists()
 
     toml = tmp_path / "f.toml"
     toml.write_text('[models.default]\nbase_url = "http://x"\nmodel = "m"\nkey_env = "AUTOMIND_TEST_NO_SUCH_KEY"\n',
@@ -317,7 +312,7 @@ def test_cli_missing_model_config_exits_2_before_touching_the_repo(tmp_path, mon
     monkeypatch.setattr(automind.config, "get_env", lambda name: None)
     assert automind.main(["run", "--repo", str(repo), "--problem", "x", "--config", str(toml)]) == 2
     assert "AUTOMIND_TEST_NO_SUCH_KEY" in capsys.readouterr().out
-    assert not (repo / ".factory").exists()
+    assert not (repo / "factory-logs").exists()
 
 
 def test_missing_model_config_message(monkeypatch):
@@ -352,7 +347,7 @@ def test_read_problem_file_text_and_url(tmp_path, monkeypatch):
 def test_cli_change_request_drops_into_the_inbox(tmp_path, capsys):
     repo = make_python_repo(tmp_path)
     assert automind.main(["change-request", "--repo", str(repo), "also add div"]) == 0
-    assert (repo / ".factory/inbox/CR-1.md").read_text(encoding="utf-8") == "also add div"
+    assert (repo / "factory-logs/inbox/CR-1.md").read_text(encoding="utf-8") == "also add div"
     assert "CR-1" in capsys.readouterr().out
 
 
@@ -364,7 +359,7 @@ def test_cli_refuses_to_start_on_a_factory_branch(tmp_path, monkeypatch, capsys)
     monkeypatch.setattr(automind.config, "get_env", lambda name: "set")
     assert automind.main(["run", "--repo", str(repo), "--problem", "x", "--config", str(toml)]) == 2
     assert "automind/run-old" in capsys.readouterr().out
-    assert not (repo / ".factory").exists()
+    assert not (repo / "factory-logs").exists()
 
 
 @pytest.mark.parametrize("use_github", [True, False])
@@ -414,16 +409,16 @@ def test_inbox_poll_url_from_settings(tmp_path):
 
 
 def test_replay_folder_finds_the_latest_archived_run(tmp_path):
-    runs = tmp_path / "repo" / ".factory" / "runs"
+    runs = tmp_path / "repo" / "factory-logs" / "runs"
     (runs / "R1").mkdir(parents=True)
     (runs / "R1" / "events.jsonl").write_text("{}\n", encoding="utf-8")
     assert automind.replay_folder(tmp_path / "repo") == runs / "R1"
-    assert automind.replay_folder(tmp_path / "repo" / ".factory") == runs / "R1"
+    assert automind.replay_folder(tmp_path / "repo" / "factory-logs") == runs / "R1"
     assert automind.replay_folder(runs / "R1") == runs / "R1"
 
 
 def test_cli_replay(tmp_path, capsys):
-    folder = tmp_path / "repo" / ".factory"
+    folder = tmp_path / "repo" / "factory-logs"
     folder.mkdir(parents=True)
     lines = [{"type": "run_started", "i": 0, "t": 1.0}, {"type": "run_finished", "status": "DONE", "i": 1, "t": 1.1}]
     (folder / "events.jsonl").write_text("\n".join(json.dumps(e) for e in lines) + "\n", encoding="utf-8")

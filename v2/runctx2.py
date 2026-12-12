@@ -1,4 +1,4 @@
-"""The v2 run context: a `.factory/` folder inside the target repo, the log and the model calls."""
+"""The v2 run context: a `factory-logs/` folder inside the target repo, the log and the model calls."""
 import time
 from pathlib import Path
 
@@ -16,11 +16,11 @@ def _stamp() -> str:
 
 
 def unique_run_id(repo: Path) -> str:
-    """`<YYYYMMDD-HHMMSS>`, with `-2`, `-3`, ... added while its branch or `.factory/runs/` folder already exists."""
+    """`<YYYYMMDD-HHMMSS>`, with `-2`, `-3`, ... added while its branch or `factory-logs/runs/` folder already exists."""
     base = _stamp()
     run_id, n = base, 1
     while (git(["rev-parse", "--verify", "-q", f"refs/heads/automind/run-{run_id}"], repo, check=False)
-           or (repo / ".factory" / "runs" / run_id).exists()):
+           or (repo / "factory-logs" / "runs" / run_id).exists()):
         n += 1
         run_id = f"{base}-{n}"
     return run_id
@@ -32,7 +32,7 @@ class RunV2:
     def __init__(self, repo: Path, settings: Settings, asks: dict[str, Ask], log: EventLog,
                  human: HumanAsk | None = None, run_id: str = ""):
         self.repo = repo
-        self.factory_dir = repo / ".factory"
+        self.factory_dir = repo / "factory-logs"
         self.settings = settings
         self.asks = asks
         self.log = log
@@ -49,7 +49,7 @@ class RunV2:
                echo: bool = True, run_id: str | None = None) -> "RunV2":
         repo = Path(repo)
         run_id = run_id or unique_run_id(repo)
-        factory_dir = repo / ".factory"
+        factory_dir = repo / "factory-logs"
         for sub in ("llm-calls", "inbox", "changes"):
             (factory_dir / sub).mkdir(parents=True, exist_ok=True)
         log = EventLog(factory_dir / "events.jsonl", echo=echo)
@@ -82,7 +82,7 @@ class RunV2:
         return ask(station, system, prompt)  # last try; a RateLimited error now ends the run
 
     def save(self, rel: str, text: str) -> str:
-        """Write a file under `.factory/`; paths that escape it are refused."""
+        """Write a file under `factory-logs/`; paths that escape it are refused."""
         path = safe_path(self.factory_dir, rel)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8", newline="\n")

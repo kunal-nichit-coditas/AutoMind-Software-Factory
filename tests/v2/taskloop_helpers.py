@@ -60,7 +60,7 @@ def head(repo, ref="HEAD") -> str:
 
 
 def events(repo, kind=None):
-    lines = (repo / ".factory/events.jsonl").read_text(encoding="utf-8").splitlines()
+    lines = (repo / "factory-logs/events.jsonl").read_text(encoding="utf-8").splitlines()
     evs = [json.loads(line) for line in lines if line.strip()]
     return [e for e in evs if kind is None or e["type"] == kind]
 

@@ -18,7 +18,25 @@ from v2.usage_proxy import UsageProxy
 NOT_INSTALLED = "aider not installed: run uv tool install --python 3.12 aider-chat"
 REPO_MAP_TIMEOUT_S = 120
 AIDER_RUN_MARGIN_S = 120  # an Aider run may take one full request plus this
-CODEBASE_NOTES = ".factory/01-codebase.md"
+CODEBASE_NOTES = "factory-logs/01-codebase.md"
+# UI libraries may ship rules for coding agents inside their package (e.g. <pkg>/agents/llms.txt).
+AGENT_RULE_GLOBS = ("node_modules/@*/*/agents/llms.txt", "node_modules/*/agents/llms.txt",
+                    "*/node_modules/@*/*/agents/llms.txt", "*/*/node_modules/@*/*/agents/llms.txt")
+
+
+def agent_rule_files(repo: Path | None) -> list[str]:
+    """Relative paths of agent-rule files shipped inside installed packages (deduplicated by package)."""
+    if repo is None:
+        return []
+    found: dict[str, str] = {}
+    for pattern in AGENT_RULE_GLOBS:
+        try:
+            for path in Path(repo).glob(pattern):
+                package = "/".join(path.parts[-4:-2])  # @scope/name
+                found.setdefault(package, path.relative_to(repo).as_posix())
+        except OSError:
+            continue
+    return sorted(found.values())
 
 
 @dataclass
@@ -36,7 +54,7 @@ class CodeEngine(Protocol):
 
 
 def changed_files(repo: Path) -> list[str]:
-    """Paths changed or created in the working tree (untracked included), without `.factory/` and `.aider*`."""
+    """Paths changed or created in the working tree (untracked included), without `factory-logs/` and `.aider*`."""
     out = git(["-c", "core.quotepath=false", "status", "--porcelain", "-uall"], repo)
     paths = []
     for line in out.splitlines():
@@ -44,12 +62,12 @@ def changed_files(repo: Path) -> list[str]:
         if " -> " in path:  # rename: keep the new name
             path = path.split(" -> ")[-1]
         path = path.strip('"')
-        if path and not path.startswith(".factory/") and not any(part.startswith(".aider") for part in Path(path).parts):
+        if path and not path.startswith("factory-logs/") and not any(part.startswith(".aider") for part in Path(path).parts):
             paths.append(path)
     return paths
 
 
-MODEL_SETTINGS_FILE = "model-settings.yml"  # in .factory/aider/; Aider model settings (reasoning_tag)
+MODEL_SETTINGS_FILE = "model-settings.yml"  # in factory-logs/aider/; Aider model settings (reasoning_tag)
 
 
 class AiderEngine:
@@ -63,7 +81,7 @@ class AiderEngine:
     # ------------------------------------------------------------ building blocks
 
     def _base_flags(self, aider_dir: Path) -> list[str]:
-        """Flags shared by edit and repo-map runs. History files live in `.factory/aider/`, not the repo."""
+        """Flags shared by edit and repo-map runs. History files live in `factory-logs/aider/`, not the repo."""
         coder = self.settings.role("coder")
         return ["--model", f"openai/{coder.model}", "--no-pretty", "--no-check-update",
                 "--analytics-disable", "--no-show-model-warnings", "--no-gitignore",
@@ -108,6 +126,8 @@ class AiderEngine:
             cmd += ["--read", path]
         if repo is None or (repo / CODEBASE_NOTES).exists():  # skip the notes if Scout never wrote them
             cmd += ["--read", CODEBASE_NOTES]
+        for path in agent_rule_files(repo):  # e.g. the UI library's rules: follow them for every screen
+            cmd += ["--read", path]
         return cmd
 
     def request_timeout_s(self) -> int:
