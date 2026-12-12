@@ -327,10 +327,10 @@ def test_problem_requesting_a_violation_term_makes_it_advisory(tmp_path, monkeyp
     from v2.stations.scout import CodebaseInfo
     from tests.v2.taskloop_helpers import make_run
     run, repo, _ = make_run(tmp_path)
-    info = CodebaseInfo(standards=["potato-auth"])
+    info = CodebaseInfo(standards=["sso-auth"])
     orch._standards_from_spec(run, info, "Add sign-in using keycloak-js (the client insists).", "## Goal\nlogin\n")
-    assert info.advisory == {"potato-auth": ["keycloak-js"]}
-    assert "standard potato-auth: 'keycloak-js' requested by the problem → advisory" in decisions(repo)
+    assert info.advisory == {"sso-auth": ["keycloak-js"]}
+    assert "standard sso-auth: 'keycloak-js' requested by the problem → advisory" in decisions(repo)
     assert json.loads((repo / "factory-logs/codebase.json").read_text(encoding="utf-8"))["advisory"] == info.advisory
 
 
