@@ -152,6 +152,11 @@ def deliver(run: RunV2, status: str, problem: str, spec: str, tasks: list[Task],
     Always ends on the default branch, so the next run starts from it. Returns the status.
     """
     run.log.emit("stage", name="deliver")
+    if status in DELIVERS_CODE:
+        from v2.browser import browser_check
+        check = browser_check(run)  # open the app in a real browser, screenshot it (best effort, bounded)
+        if check.get("screenshot"):
+            run.log.emit("decision", text=f"browser screenshot: {check['screenshot']}")
     base = getattr(run, "base_sha", None)
     commits = (int(git(["rev-list", "--count", f"{base}..HEAD"], run.repo, check=False) or 0)
                if base else commit_count(run.repo, default))
