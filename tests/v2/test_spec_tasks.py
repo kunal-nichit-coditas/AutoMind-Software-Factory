@@ -141,3 +141,12 @@ def test_fallback_status_and_spec_feedback_without_spec(tmp_path):
     assert done[-1]["status"] == "fallback"
     run.asks["planner"] = llm
     assert make_spec(run, "p", info(), feedback="fix") == SPEC
+
+
+def test_check_only_tasks_are_dropped(tmp_path):
+    work = task_json(files_to_edit=["calc.py"])
+    check = task_json(id="T02", title="Run typecheck and build", files_to_edit=[], depends_on=["T01"])
+    run, llm, repo = make_run(tmp_path, {"plan": [json.dumps([work, check])]})
+    tasks = make_tasks(run, SPEC, info())
+    assert [t.title for t in tasks] == [work["title"]]
+    assert "dropped 1 check-only task" in "\n".join(e.get("text", "") for e in run.log.since(0) if e["type"] == "decision")

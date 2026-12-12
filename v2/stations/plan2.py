@@ -22,7 +22,8 @@ Reply with a JSON array ONLY (no prose, no code fence). Each element is an objec
   "no_test": true only when the task has no meaningful test (docs, config)
   "depends_on": ids of earlier tasks this one needs ([] if none)
 
-Every acceptance criterion must be covered by some task. Reuse existing modules and conventions. Use at most {max_tasks} tasks."""
+Every acceptance criterion must be covered by some task. Reuse existing modules and conventions. Use at most {max_tasks} tasks.
+Every task must change files: never plan a task that only runs tests, typecheck, build, lint or a review (the factory runs all of those after every task). Keep a function, its export and its tests in ONE task; fewer, complete tasks are better than many tiny ones."""
 
 
 def _extract_json_array(text: str) -> list:
@@ -89,6 +90,12 @@ def _parse_tasks(run: RunV2, reply: str) -> list[Task]:
     items = _extract_json_array(reply)
     if not isinstance(items, list) or not items or not all(isinstance(i, dict) for i in items):
         raise ValueError("expected a non-empty JSON array of task objects")
+    editing = [item for item in items if not isinstance(item, dict) or item.get("files_to_edit")]
+    if editing and len(editing) < len(items):
+        dropped = [str(item.get("title", "")) for item in items if isinstance(item, dict) and not item.get("files_to_edit")]
+        run.log.emit("decision", text=f"dropped {len(dropped)} check-only task(s) with no files to edit "
+                                      f"({'; '.join(dropped)[:150]}) → the gates check every task anyway")
+        items = editing
     max_tasks = run.settings.limits.max_tasks
     if len(items) > max_tasks:
         run.log.emit("decision", text=f"plan has {len(items)} tasks → keeping the first {max_tasks}")
