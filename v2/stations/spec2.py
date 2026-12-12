@@ -16,6 +16,8 @@ Write the spec in Markdown with exactly these sections:
 
 Reuse the existing modules and conventions described in the codebase notes; do not propose a rewrite. Keep the scope to the problem statement and nothing more. Aim for about 3 to 7 acceptance criteria.
 
+Never drop, weaken or redefine anything the problem statement explicitly asks for (for example "saved on the server" must stay server-side storage, never browser storage). Assumptions only fill gaps the statement leaves open; "Out of scope" must never contain an explicit requirement. If the codebase lacks a piece the requirement needs, include the smallest addition that provides it, following the codebase's conventions. Each acceptance criterion must be testable in the project's test environment (do not rely on browser-only APIs in tests that run in Node).
+
 Decide on your own and record assumptions. Exception, used rarely: if the problem statement is so unclear that no reasonable assumption allows a spec, reply with exactly one line and nothing else:
 BLOCKER: <one question>
 
