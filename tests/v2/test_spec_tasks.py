@@ -150,3 +150,12 @@ def test_check_only_tasks_are_dropped(tmp_path):
     tasks = make_tasks(run, SPEC, info())
     assert [t.title for t in tasks] == [work["title"]]
     assert "dropped 1 check-only task" in "\n".join(e.get("text", "") for e in run.log.since(0) if e["type"] == "decision")
+
+
+def test_code_only_task_does_not_need_a_test_when_a_later_task_writes_it(tmp_path):
+    code = task_json(files_to_edit=["calc.py"])
+    tests = task_json(id="T02", title="Test mul", files_to_edit=["test_mul.py"])
+    alone = task_json(id="T03", title="Add div", files_to_edit=["calc.py"])
+    run, llm, repo = make_run(tmp_path, {"plan": [json.dumps([code, tests, alone])]})
+    tasks = make_tasks(run, SPEC, info())
+    assert [t.no_test for t in tasks] == [True, False, False]  # T03 has no later test task: still needs one

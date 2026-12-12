@@ -119,7 +119,22 @@ def _parse_tasks(run: RunV2, reply: str) -> list[Task]:
             files_to_read=_clean_paths(run, task_id, item.get("files_to_read"), must_exist=True),
             acs=[str(a) for a in item.get("acs") or []], test_expectation=str(item.get("test_expectation", "")),
             no_test=bool(item.get("no_test", False)), depends_on=depends))
+    _tests_in_their_own_task(run, tasks)
     return tasks
+
+
+def _tests_in_their_own_task(run: RunV2, tasks: list[Task]) -> None:
+    """When the plan puts tests in a later task of their own, a code-only task cannot add a test (it may only
+    edit its own files): it must not be failed for "no test changed". The test task still checks the code."""
+    from v2.stations.gates import looks_like_test
+    test_tasks = [t for t in tasks if any(looks_like_test(f) for f in t.files_to_edit)]
+    for task in tasks:
+        if task.no_test or not task.files_to_edit or any(looks_like_test(f) for f in task.files_to_edit):
+            continue
+        if any(tasks.index(t) > tasks.index(task) for t in test_tasks):
+            task.no_test = True
+            run.log.emit("decision", text=f"{task.id}: its tests are planned in a later task → no test change "
+                                          "required here")
 
 
 def _fallback_task(spec: str) -> Task:
