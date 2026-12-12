@@ -179,6 +179,19 @@ def deliver(run: RunV2, status: str, problem: str, spec: str, tasks: list[Task],
     return status
 
 
+STALE_AT_START = ("tasks.json", "tasks.md", "REPORT.md")  # a previous run's plan and report (still in git history)
+
+
+def clear_previous_plan(factory_dir: Path) -> None:
+    """Before a new run: remove the previous run's task list and report, so the dashboard and the progress
+    reported to the organisers never show the old run's tasks (e.g. "T01 failed") while the new one starts."""
+    for name in STALE_AT_START:
+        try:
+            (Path(factory_dir) / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def archive_live_log(factory_dir: Path) -> None:
     """Before a new run opens the live log: move a previous run's log to `runs/<its run id>/`.
 
