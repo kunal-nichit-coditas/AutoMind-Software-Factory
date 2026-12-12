@@ -24,7 +24,7 @@ from v2.settings import Settings
 from v2.standards import load_standards, mentions_marker, requested_terms, standards_dir
 from v2.stations.accept import AcceptResult, ac_lines, accept
 from v2.stations.change import apply_change
-from v2.stations.deliver import LIVE_FILES, archive_live_log, build_report, deliver
+from v2.stations.deliver import LIVE_FILES, archive_live_log, build_report, clear_previous_plan, deliver
 from v2.stations.gates import TOOL_CACHES
 from v2.stations.plan2 import make_tasks
 from v2.stations.scout import CodebaseInfo, scout
@@ -57,6 +57,7 @@ def run_v2(repo_dir: Path, problem: str, settings: Settings, asks: dict[str, Ask
     `on_run_created(run, inbox)` lets the dashboard follow the run and post change requests to it.
     """
     archive_live_log(Path(repo_dir) / "factory-logs")  # a rerun starts a fresh live event log
+    clear_previous_plan(Path(repo_dir) / "factory-logs")  # and never shows the previous run's tasks
     run = RunV2.create(Path(repo_dir), settings, asks, human=human, echo=echo, run_id=run_id)
     if proxy is not None:
         proxy.log = run.log  # every model call's token usage lands in this run's event log

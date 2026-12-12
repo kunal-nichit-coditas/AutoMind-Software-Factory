@@ -424,3 +424,23 @@ def test_cli_replay(tmp_path, capsys):
     (folder / "events.jsonl").write_text("\n".join(json.dumps(e) for e in lines) + "\n", encoding="utf-8")
     assert automind.main(["replay", str(tmp_path / "repo"), "--speed", "100"]) == 0
     assert "Final status: DONE" in capsys.readouterr().out
+
+
+def test_a_rerun_never_shows_the_previous_runs_tasks(tmp_path, monkeypatch):
+    from v2 import orchestrator
+    repo = make_python_repo(tmp_path)
+    old = repo / "factory-logs"
+    old.mkdir(exist_ok=True)
+    (old / "tasks.json").write_text('[{"id": "T01", "status": "failed"}]', encoding="utf-8")
+    (old / "REPORT.md").write_text("old", encoding="utf-8")
+    seen = {}
+
+    def stop_after_start(*a, **k):
+        seen["tasks"] = (old / "tasks.json").exists()
+        seen["report"] = (old / "REPORT.md").exists()
+        raise RuntimeError("stop")
+    monkeypatch.setattr(orchestrator, "default_branch", stop_after_start)
+    llm, asks = fake()
+    with pytest.raises(RuntimeError):
+        go(tmp_path, asks, FakeEngine({}), repo=repo)
+    assert seen == {"tasks": False, "report": False}
