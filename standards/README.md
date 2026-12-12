@@ -24,7 +24,7 @@ Note: package.json is parsed per line (`"name": "version"` pairs), so a banned n
 Files without a valid front-matter block are skipped (a decision is logged).
 
 ## How the factory uses them
-1. Scout detects applicable standards (saved in `.factory/codebase.json`) and notes violations already in the baseline.
+1. Scout detects applicable standards (saved in `factory-logs/codebase.json`) and notes violations already in the baseline.
 2. Spec, Plan, the coder's instructions and the reviewer prompt include the guidance of applicable standards only.
 3. The standards gate (after lint and tests) fails a task that adds a violating dependency or text; the message
    is fed back to the coder like any gate failure.

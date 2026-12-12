@@ -30,8 +30,8 @@ def with_origin(repo, tmp_path):
 
 def test_reporter_appending_between_commit_and_integrate_does_not_break_the_merge(tmp_path, monkeypatch):
     repo = make_python_repo(tmp_path)
-    (repo / ".factory").mkdir()
-    (repo / ".factory/reports.jsonl").write_text('{"old": 1}\n', encoding="utf-8")
+    (repo / "factory-logs").mkdir()
+    (repo / "factory-logs/reports.jsonl").write_text('{"old": 1}\n', encoding="utf-8")
     sh(repo, "add", "-A")
     sh(repo, "commit", "-m", "an earlier run tracked its reports log")  # how the rehearsal repo looked
     with_origin(repo, tmp_path)
@@ -39,7 +39,7 @@ def test_reporter_appending_between_commit_and_integrate_does_not_break_the_merg
     real_integrate = repo_mod.integrate
 
     def integrate_while_reporting(repo_dir, *args, **kwargs):
-        with open(repo_dir / ".factory/reports.jsonl", "a", encoding="utf-8") as f:
+        with open(repo_dir / "factory-logs/reports.jsonl", "a", encoding="utf-8") as f:
             f.write('{"report": "sent by the reporter thread"}\n')  # the reporter thread, at a bad moment
         return real_integrate(repo_dir, *args, **kwargs)
 
@@ -50,10 +50,10 @@ def test_reporter_appending_between_commit_and_integrate_does_not_break_the_merg
     assert status == "DONE"
     assert all(e["merged"] for e in events(repo, "pr")), events(repo, "pr")
     assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == "main"
-    assert porcelain(repo) == ""  # no `M .factory/reports.jsonl` left behind
-    assert git(["ls-files", ".factory/reports.jsonl"], repo) == ""  # untracked from now on
-    assert git(["ls-files", ".factory/runs/T/reports.jsonl"], repo)  # the run's copy is committed
-    assert "sent by the reporter thread" in (repo / ".factory/runs/T/reports.jsonl").read_text(encoding="utf-8")
+    assert porcelain(repo) == ""  # no `M factory-logs/reports.jsonl` left behind
+    assert git(["ls-files", "factory-logs/reports.jsonl"], repo) == ""  # untracked from now on
+    assert git(["ls-files", "factory-logs/runs/T/reports.jsonl"], repo)  # the run's copy is committed
+    assert "sent by the reporter thread" in (repo / "factory-logs/runs/T/reports.jsonl").read_text(encoding="utf-8")
 
 
 def test_task_commits_never_contain_the_reports_log(tmp_path):
@@ -68,7 +68,7 @@ def test_task_commits_never_contain_the_reports_log(tmp_path):
     status, repo = go(tmp_path, asks, ReportingEngine({"T01": [MUL_EDIT], "T02": [DIV_EDIT]}))
     assert status == "DONE"
     touched = git(["log", "--format=", "--name-only", "main"], repo).splitlines()
-    assert ".factory/reports.jsonl" not in touched
+    assert "factory-logs/reports.jsonl" not in touched
 
 
 # ------------------------------------------------------------------ 3. crash recovery
@@ -79,7 +79,7 @@ def test_crash_commits_the_factory_record_and_returns_to_main(tmp_path):
     class InterruptedPlan:
         def __call__(self, station, system, prompt):
             if station == "plan":
-                (tmp_path / "pyrepo/.factory/extra-note.md").write_text("a note\n", encoding="utf-8")
+                (tmp_path / "pyrepo/factory-logs/extra-note.md").write_text("a note\n", encoding="utf-8")
                 raise KeyboardInterrupt
             return llm(station, system, prompt)
 
@@ -88,20 +88,21 @@ def test_crash_commits_the_factory_record_and_returns_to_main(tmp_path):
     with pytest.raises(KeyboardInterrupt):
         go(tmp_path, asks, FakeEngine({}), repo=repo)
     assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == "main"
-    subjects = git(["log", "--format=%s", "automind/run-T"], repo)
+    subjects = git(["log", "--format=%s", "main"], repo)
     assert "chore(factory): crashed run record" in subjects
-    assert "CRASHED" in git(["show", "automind/run-T:.factory/REPORT.md"], repo)
+    assert "CRASHED" in git(["show", "main:factory-logs/REPORT.md"], repo)
     assert porcelain(repo) == ""
 
 
-def test_crash_on_main_commits_nothing_there(tmp_path, monkeypatch):
+def test_crash_on_main_commits_only_the_factory_record(tmp_path, monkeypatch):
     llm, asks = fake()
     repo = make_python_repo(tmp_path)
     before = git(["rev-parse", "main"], repo)
     monkeypatch.setattr(orchestrator, "start_branch", lambda *a: (_ for _ in ()).throw(RuntimeError("boom")))
     with pytest.raises(RuntimeError):
         go(tmp_path, asks, FakeEngine({}), repo=repo)
-    assert git(["rev-parse", "main"], repo) == before
+    new = git(["log", "--format=%s", f"{before}..main"], repo).splitlines()
+    assert new in ([], ["chore(factory): crashed run record"])  # no code, only the factory's record
 
 
 def test_checkout_refused_after_a_crash_logs_the_recovery_command(tmp_path, monkeypatch):
@@ -184,7 +185,7 @@ def test_spec_station_saves_the_labelled_spec(tmp_path):
     run.asks["planner"] = FakeLLM({"spec": [REHEARSAL_SPEC]})
     spec = make_spec(run, "budgets", make_info())
     assert "AC1:" in spec and "1. AC8" not in spec and "8. AC8:" in spec
-    assert (repo / ".factory/02-spec.md").read_text(encoding="utf-8") == spec
+    assert (repo / "factory-logs/02-spec.md").read_text(encoding="utf-8") == spec
     assert "AC1, AC2" in SYSTEM and "label" in SYSTEM.lower()
 
 
@@ -209,7 +210,7 @@ def test_rehearsal_spec_and_reply_give_partial_not_done(tmp_path):
     assert result.failed_acs() == ["AC1", "AC7", "AC8"]
     done = Task("T01", "a", "g", [], [], [], "", status="done")
     assert final_status([done], result) == "PARTIAL"
-    assert "| AC7 | NO |" in (repo / ".factory/acceptance.md").read_text(encoding="utf-8")
+    assert "| AC7 | NO |" in (repo / "factory-logs/acceptance.md").read_text(encoding="utf-8")
 
 
 def test_zero_evaluated_criteria_is_never_done(tmp_path):
@@ -226,7 +227,7 @@ def test_run_with_unverifiable_criteria_reports_partial(tmp_path):
     llm, asks = fake(spec=[spec], plan=[plan], accept=['{"notes": "nothing to judge"}'])
     status, repo = go(tmp_path, asks, FakeEngine({"T01": [MUL_EDIT]}))
     assert status == "PARTIAL"
-    assert "acceptance criteria could not be verified" in (repo / ".factory/REPORT.md").read_text(encoding="utf-8")
+    assert "acceptance criteria could not be verified" in (repo / "factory-logs/REPORT.md").read_text(encoding="utf-8")
 
 
 # ------------------------------------------------------------------ 4. acceptance reviewer down
@@ -243,7 +244,7 @@ def test_accept_survives_a_reviewer_outage(tmp_path):
     asks = {role: DownAtAccept() for role in asks}
     status, repo = go(tmp_path, asks, FakeEngine({"T01": [MUL_EDIT], "T02": [DIV_EDIT]}))
     assert status == "PARTIAL"
-    report = (repo / ".factory/REPORT.md").read_text(encoding="utf-8")
+    report = (repo / "factory-logs/REPORT.md").read_text(encoding="utf-8")
     assert "| AC1 | NO |" in report and "acceptance check unavailable: ConnectionError" in report
     assert events(repo, "run_finished")[-1]["status"] == "PARTIAL"  # Deliver still ran
 
@@ -330,7 +331,7 @@ def test_problem_requesting_a_violation_term_makes_it_advisory(tmp_path, monkeyp
     orch._standards_from_spec(run, info, "Add sign-in using keycloak-js (the client insists).", "## Goal\nlogin\n")
     assert info.advisory == {"potato-auth": ["keycloak-js"]}
     assert "standard potato-auth: 'keycloak-js' requested by the problem → advisory" in decisions(repo)
-    assert json.loads((repo / ".factory/codebase.json").read_text(encoding="utf-8"))["advisory"] == info.advisory
+    assert json.loads((repo / "factory-logs/codebase.json").read_text(encoding="utf-8"))["advisory"] == info.advisory
 
 
 # ------------------------------------------------------------------ 8. change requests after the last task
@@ -419,9 +420,9 @@ def test_crash_inside_a_task_commits_the_record_on_the_run_branch(tmp_path):
     with pytest.raises(KeyboardInterrupt):
         go(tmp_path, asks, InterruptedEdit({"T01": [MUL_EDIT]}), repo=repo)
     assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == "main" and porcelain(repo) == ""
-    assert "chore(factory): crashed run record" in git(["log", "--format=%s", "automind/run-T"], repo)
-    report = git(["show", "automind/run-T:.factory/REPORT.md"], repo)  # where print_outcome points
+    assert "chore(factory): crashed run record" in git(["log", "--format=%s", "main"], repo)
+    report = git(["show", "main:factory-logs/REPORT.md"], repo)  # where print_outcome points
     assert "CRASHED" in report
-    tasks = json.loads(git(["show", "automind/run-T:.factory/tasks.json"], repo))
+    tasks = json.loads(git(["show", "main:factory-logs/tasks.json"], repo))
     assert tasks[0]["status"] == "running"  # the task branch's uncommitted notes were carried over
-    assert "def mul" not in git(["show", "automind/run-T:calc.py"], repo)  # the half-done code was not
+    assert "def mul" not in git(["show", "main:calc.py"], repo)  # the half-done code was not

@@ -47,12 +47,14 @@ def build_instructions(task: Task, info: CodebaseInfo, attempt_feedback: str, se
         f"## Files\nEdit: {', '.join(task.files_to_edit) or '(choose the right files)'}\n"
         f"Read for context: {', '.join(task.files_to_read) or '(none)'}",
         f"## Tests\n{tests}",
-        f"## Codebase conventions (from .factory/01-codebase.md)\n{info.conventions() or '(none recorded)'}",
+        f"## Codebase conventions (from factory-logs/01-codebase.md)\n{info.conventions() or '(none recorded)'}",
         "## Rules\n"
         "- Follow the existing style, naming and structure of this codebase; keep the change small.\n"
         f"{test_rule}\n"
-        "- Never edit .factory/, CI config (.github/) or lockfiles.\n"
-        "- Do not weaken or delete existing tests to make them pass; fix the code instead.",
+        "- Never edit factory-logs/, CI config (.github/) or lockfiles.\n"
+        "- Do not weaken or delete existing tests to make them pass; fix the code instead.\n"
+        "- If an installed package ships rules for coding agents (an attached llms.txt, e.g. the UI component\n"
+        "  library), follow them exactly: build every screen from its components and never restyle them.",
     ]
     standards = guidance_for(info, settings) if settings is not None else ""
     if standards:
@@ -243,7 +245,7 @@ def _give_up(run: RunV2, task: Task, tasks: list[Task] | None, branch: str, inte
     git(["merge", "--abort"], run.repo, check=False)
     if git(["rev-parse", "HEAD"], run.repo) != git(["rev-parse", integration], run.repo):
         git(["reset", "-q", "--mixed", integration], run.repo)  # undo a task commit, keep files for the clean-up
-    clean_worktree(run.repo)  # like reset --hard + clean -fd, but keeps .factory/ (the run's own record)
+    clean_worktree(run.repo)  # like reset --hard + clean -fd, but keeps factory-logs/ (the run's own record)
     git(["checkout", integration], run.repo)
     git(["branch", "-D", branch], run.repo, check=False)
     task.notes = reason  # the orchestrator reads it to count crashes in a row

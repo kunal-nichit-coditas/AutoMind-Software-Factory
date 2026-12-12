@@ -1,4 +1,4 @@
-"""The task list shared by the planner and the engine: `.factory/tasks.json` plus a readable `tasks.md`."""
+"""The task list shared by the planner and the engine: `factory-logs/tasks.json` plus a readable `tasks.md`."""
 import json
 from dataclasses import asdict, dataclass, field
 

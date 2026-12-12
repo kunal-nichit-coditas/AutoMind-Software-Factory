@@ -262,16 +262,16 @@ def test_commit_all_skips_when_only_env_files_changed(work):
 
 
 def test_commit_paths_commits_only_its_folders_never_env(work):
-    (work / ".factory").mkdir()
-    (work / ".factory/notes.md").write_text("n\n", encoding="utf-8")
-    (work / ".factory/.env").write_text("SECRET=1\n", encoding="utf-8")
-    (work / ".factory/log.jsonl").write_text("{}\n", encoding="utf-8")
+    (work / "factory-logs").mkdir()
+    (work / "factory-logs/notes.md").write_text("n\n", encoding="utf-8")
+    (work / "factory-logs/.env").write_text("SECRET=1\n", encoding="utf-8")
+    (work / "factory-logs/log.jsonl").write_text("{}\n", encoding="utf-8")
     (work / "other.txt").write_text("not mine\n", encoding="utf-8")
-    assert r.commit_paths(work, [".factory"], "chore: notes") is not None
+    assert r.commit_paths(work, ["factory-logs"], "chore: notes") is not None
     tracked = r.git(["ls-files"], work).splitlines()
-    assert ".factory/notes.md" in tracked and ".factory/log.jsonl" in tracked
-    assert ".factory/.env" not in tracked and "other.txt" not in tracked
-    assert r.commit_paths(work, [".factory"], "chore: again") is None
+    assert "factory-logs/notes.md" in tracked and "factory-logs/log.jsonl" in tracked
+    assert "factory-logs/.env" not in tracked and "other.txt" not in tracked
+    assert r.commit_paths(work, ["factory-logs"], "chore: again") is None
 
 
 def test_prepare_workspace_never_reads_the_repo_as_an_option(tmp_path, monkeypatch):

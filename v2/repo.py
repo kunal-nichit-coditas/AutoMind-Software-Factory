@@ -18,7 +18,9 @@ GH_TIMEOUT = 120
 CLONE_TIMEOUT = 600
 STAGE_CHUNK = 100  # paths per `git add` call (Windows limits the command-line length)
 TRAILER = "Co-Authored-By: AutoMind Factory <automind@localhost>"
-FALLBACK_IDENTITY = ["-c", "user.name=AutoMind Factory", "-c", "user.email=automind@localhost"]
+# Every factory commit carries the factory's own git name (never the person running it).
+FACTORY_IDENTITY = ["-c", "user.name=AutoMind Factory", "-c", "user.email=automind@localhost"]
+FALLBACK_IDENTITY = FACTORY_IDENTITY  # old name, kept for callers
 
 
 class GitError(RuntimeError):
@@ -108,7 +110,7 @@ def commit_all(repo: Path, message: str, exclude: list[str] | None = None) -> st
         return None
     if TRAILER not in message:
         message = f"{message.rstrip()}\n\n{TRAILER}"
-    identity = [] if git(["config", "user.email"], repo, check=False) else FALLBACK_IDENTITY
+    identity = FACTORY_IDENTITY
     git([*identity, "commit", "-m", message], repo)
     return git(["rev-parse", "HEAD"], repo)
 
@@ -123,7 +125,7 @@ def commit_paths(repo: Path, paths: list[str], message: str, force: list[str] | 
         return None
     if TRAILER not in message:
         message = f"{message.rstrip()}\n\n{TRAILER}"
-    identity = [] if git(["config", "user.email"], repo, check=False) else FALLBACK_IDENTITY
+    identity = FACTORY_IDENTITY
     git([*identity, "commit", "-m", message], repo)
     return git(["rev-parse", "HEAD"], repo)
 
@@ -210,7 +212,7 @@ def commit_count(repo: Path, base: str) -> int:
 def merge_local(repo: Path, branch: str, into: str, message: str) -> str:
     """Merge `branch` into `into` with a merge commit; returns the new HEAD sha."""
     git(["checkout", into], repo)
-    identity = [] if git(["config", "user.email"], repo, check=False) else FALLBACK_IDENTITY
+    identity = FACTORY_IDENTITY
     try:
         git([*identity, "merge", "--no-ff", "-m", f"{message}\n\n{TRAILER}", branch], repo)
     except GitError:
@@ -252,7 +254,7 @@ def exclude_locally(repo: Path, patterns: list[str]) -> None:
         exclude.write_text(text + "\n".join(missing) + "\n", encoding="utf-8", newline="\n")
 
 
-def working_change(repo: Path, base: str, max_chars: int = 60000, skip: str = ".factory") -> tuple[list[str], str]:
+def working_change(repo: Path, base: str, max_chars: int = 60000, skip: str = "factory-logs") -> tuple[list[str], str]:
     """Stage the uncommitted work (never `.env`) and return (files, diff) against `base`, without `skip`."""
     _stage(repo)
     only = ["--", ".", f":(exclude){skip}"]
@@ -263,7 +265,7 @@ def working_change(repo: Path, base: str, max_chars: int = 60000, skip: str = ".
     return [line for line in names.splitlines() if line], text
 
 
-def clean_worktree(repo: Path, keep: str = ".factory") -> None:
+def clean_worktree(repo: Path, keep: str = "factory-logs") -> None:
     """Throw away every uncommitted change (like reset --hard + clean -fd) except under `keep`."""
     others = ["--", ".", f":(exclude){keep}"]
     git(["reset", "-q", "HEAD", *others], repo, check=False)  # unstage (may be a no-op)
@@ -351,7 +353,13 @@ def integrate(repo: Path, branch: str, into: str, title: str, body: str,
     """
     if github is None or not github.available(repo):
         sha = merge_local(repo, branch, into, title)
-        return {"mode": "local", "pr_url": None, "merged": True, "sha": sha, "pr_open": False}
+        result = {"mode": "local", "pr_url": None, "merged": True, "sha": sha, "pr_open": False}
+        if _origin_url(repo):  # publish right away: the last commit on the remote main is what counts
+            try:
+                _checked(["git", "push", "origin", into], Path(repo), GH_TIMEOUT, True)
+            except GitError as exc:
+                result["error"] = f"push failed: {str(exc)[-200:]}"
+        return result
 
     try:
         github.push(repo, into)  # the PR base must exist on origin

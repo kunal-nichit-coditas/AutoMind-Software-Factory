@@ -181,7 +181,7 @@ def test_get_setup_never_contains_the_key_or_the_auth_header(site, paths):
     assert [f["model"] for f in view["fallbacks"]] == ["qwen2.5-coder:7b"]
     assert view["fallbacks"][0]["key_present"] is False
     assert view["report"] == {"url": "http://old-report/api", "team": "Old", "auth_header_set": True,
-                              "interval_s": 120}
+                              "interval_s": 120, "token_set": False}
     assert view["config_path"] == str(paths["config"]) and view["run_active"] is False
 
 

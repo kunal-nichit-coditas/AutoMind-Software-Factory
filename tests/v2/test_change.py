@@ -21,7 +21,7 @@ def make_run(tmp_path, replies=None):
 
 
 def events(repo):
-    return [json.loads(l) for l in (repo / ".factory/events.jsonl").read_text(encoding="utf-8").splitlines()]
+    return [json.loads(l) for l in (repo / "factory-logs/events.jsonl").read_text(encoding="utf-8").splitlines()]
 
 
 def task(id, status="pending", **kw):
@@ -45,7 +45,7 @@ def test_change_request_replans_pending_only(tmp_path):
     assert by["T02"].title == "new title" and by["T02"].status == "pending"
     assert by["T04"].status == "cancelled"
     assert by["T05"].files_to_edit == ["new.py"] and by["T05"].depends_on == ["T01"]
-    f = repo / ".factory"
+    f = repo / "factory-logs"
     assert (f / "changes/CR-1-spec-before.md").read_text(encoding="utf-8") == SPEC
     assert (f / "02-spec.md").read_text(encoding="utf-8") == NEW_SPEC
     assert "please change" in (f / "changes/CR-1.md").read_text(encoding="utf-8")
@@ -72,11 +72,11 @@ def test_inbox_submit_poll_done_and_dropped_file(tmp_path):
     run, repo = make_run(tmp_path)
     inbox = ChangeInbox(run)
     assert inbox.submit("first") == "CR-1"
-    note = repo / ".factory/inbox/my note.txt"
+    note = repo / "factory-logs/inbox/my note.txt"
     note.write_text("dropped", encoding="utf-8")
     os.utime(note, (1, 1))
     assert inbox.poll() == [("CR-1", "first"), ("CR-2", "dropped")]
-    assert not (repo / ".factory/inbox/my note.txt").exists()
+    assert not (repo / "factory-logs/inbox/my note.txt").exists()
     inbox.mark_done("CR-1")
     assert ChangeInbox(run).poll() == [("CR-2", "dropped")]
     assert submit_to_repo(repo, "from cli") == "CR-3"
@@ -154,7 +154,7 @@ def test_spec_losing_all_headings_is_rejected(tmp_path):
 def test_non_utf8_and_fresh_dropped_files(tmp_path):
     import os
     run, repo = make_run(tmp_path)
-    inbox_dir = repo / ".factory/inbox"
+    inbox_dir = repo / "factory-logs/inbox"
     old = inbox_dir / "a.txt"
     old.write_bytes("caf\xe9".encode("cp1252"))
     os.utime(old, (1, 1))

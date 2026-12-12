@@ -1,4 +1,4 @@
-"""Spec station (v2): problem statement + codebase notes -> `.factory/02-spec.md`."""
+"""Spec station (v2): problem statement + codebase notes -> `factory-logs/02-spec.md`."""
 from v2.runctx2 import RunV2
 from v2.stations.accept import ac_ids, label_acceptance_criteria
 from v2.standards import guidance_for

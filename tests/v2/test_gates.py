@@ -15,7 +15,7 @@ def test_looks_like_test():
 
 def test_is_protected_unless_listed():
     task = make_task(files_to_edit=["calc.py", "poetry.lock"])
-    assert ".factory/" in PROTECTED
+    assert "factory-logs/" in PROTECTED
     assert is_protected(".github/workflows/ci.yml", task)
     assert is_protected("web/package-lock.json", task)
     assert not is_protected("poetry.lock", task)

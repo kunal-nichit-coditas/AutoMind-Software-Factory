@@ -61,7 +61,7 @@ Timeline:
 | When | Do | Expect |
 |---|---|---|
 | T+0 | start the mock server, then the run | Scout reads the repo, baseline tests pass (6 py / 4 js) |
-| T+2 to 5 | watch Spec, Plan | `.factory/02-spec.md`, 3-5 tasks on the board |
+| T+2 to 5 | watch Spec, Plan | `factory-logs/02-spec.md`, 3-5 tasks on the board |
 | about half the tasks done | send the change request (below) | CR banner; applied before the next task |
 | until done | watch tasks, PR links, reports | each task: branch, gates, review, merge |
 | end | open REPORT.md from the banner | status DONE or PARTIAL, ACs listed |
@@ -94,10 +94,10 @@ What to watch:
   (Aider's background chat summary racing its own exit at the end of a `--message-file` run). Ignore it.
 
 Where things end up (all inside the target repo, `workspaces/practice-py/`):
-- `.factory/REPORT.md`: final report. `.factory/01-codebase.md`, `02-spec.md`, `tasks.md`/`tasks.json`,
+- `factory-logs/REPORT.md`: final report. `factory-logs/01-codebase.md`, `02-spec.md`, `tasks.md`/`tasks.json`,
   `reviews/`, `changes/CR-<n>.md`, `acceptance.md`: the handoffs.
-- `.factory/events.jsonl` (live, untracked) and `.factory/runs/<id>/events.jsonl` (committed copy): the event stream;
-  `.factory/reports.jsonl` (live, untracked) and `.factory/runs/<id>/reports.jsonl` (committed copy): every report sent.
+- `factory-logs/events.jsonl` (live, untracked) and `factory-logs/runs/<id>/events.jsonl` (committed copy): the event stream;
+  `factory-logs/reports.jsonl` (live, untracked) and `factory-logs/runs/<id>/reports.jsonl` (committed copy): every report sent.
 - Branch `automind/run-<date>` with one merged PR per task plus a final PR (local-only repos: `git log --graph`).
 - `mock_reports.jsonl` (factory folder): what the mock server received.
 
@@ -152,7 +152,7 @@ down. A change of more than 20 % shows as a decision, e.g. `timeout (coder/gemma
 `timeout_s` is the ceiling. Aider's `--timeout` is the proxy's client timeout: the worst case of the whole failover
 chain (per provider the learned limit plus the full-timeout retry, plus the 45 s retry budget), so Aider never gives up
 before the proxy. `cooldown_s` (default 300 s) is per provider and applies to 5xx/timeouts only; quota and credit
-exhaustion keep their own rules (the reset time, at least 10 min for daily limits). For Aider the factory writes `.factory/aider/model-settings.yml` (`reasoning_tag`) and passes `--model-settings-file`,
+exhaustion keep their own rules (the reset time, at least 10 min for daily limits). For Aider the factory writes `factory-logs/aider/model-settings.yml` (`reasoning_tag`) and passes `--model-settings-file`,
 so Aider strips the tag itself. Upstream 5xx/timeout errors are retried like rate limits.
 
 ### Backup providers (failover)
@@ -189,8 +189,8 @@ What the rehearsal found, and what was fixed afterwards:
   checked and an empty table counted as "all met", although the acceptance reviewer had flagged AC1, AC7 and AC8 as
   unmet. Now the spec station labels such lists `AC1:`, `AC2:`..., Accept falls back to the ids in the reviewer's
   reply, and a run with zero checked criteria is PARTIAL ("acceptance criteria could not be verified").
-- `.factory/reports.jsonl` was tracked and left modified on main: it is now a live log like `events.jsonl` (never
-  tracked; Deliver commits a copy to `.factory/runs/<id>/reports.jsonl`).
+- `factory-logs/reports.jsonl` was tracked and left modified on main: it is now a live log like `events.jsonl` (never
+  tracked; Deliver commits a copy to `factory-logs/runs/<id>/reports.jsonl`).
 - A hung free-tier request blocked about 14 min (`timeout_s = 900`): now `timeout_s = 200` plus the adaptive timeout.
 - "all providers exhausted (reviewer)" occurred once (the retry loop recovered): a task review outage now merges
   with the decision "review unavailable → merging (gates passed)"; an Accept outage gives PARTIAL, Deliver still runs.
@@ -244,25 +244,25 @@ Morning (once the protocol and endpoints are shared):
 2. On the Setup & Start page: repo URL (yours, with push access), problem statement, Hands-off on, **Start**. CLI fallback:
    `python automind.py run --repo <github-url> --problem <file|text|url> --ui --auto`
    (or `git clone <url> workspaces/<name>` and pass `--repo workspaces/<name>`; a clean working tree (ignoring
-   `.factory/`) on a non-`automind/` branch is required). Drop `--auto` only if someone will watch the page: a BLOCKER
+   `factory-logs/`) on a non-`automind/` branch is required). Drop `--auto` only if someone will watch the page: a BLOCKER
    question then waits up to 10 min for an answer on the page before the factory assumes and goes on. Without `--ui`,
    the terminal asks only when it is interactive (a TTY); otherwise the factory assumes.
 3. Walk away. When the change request arrives, post it once:
    `python automind.py change-request --repo workspaces/<name> "<text>"` (or the dashboard form, or drop a file into
-   `<repo>/.factory/inbox/`). A request that arrives after the last task (even during Accept) still gets one more
+   `<repo>/factory-logs/inbox/`). A request that arrives after the last task (even during Accept) still gets one more
    round: it is applied, its tasks run, and Accept runs once more (if the deadline allows).
 4. **Never edit the repo by hand during the run**: every human input has to be reported. Only answer a BLOCKER
    question if one appears (it is reported automatically).
 
 Recovery:
-- Crash or Ctrl+C: a `CRASHED` report is sent, REPORT.md written and the run's `.factory/` record committed on its
+- Crash or Ctrl+C: a `CRASHED` report is sent, REPORT.md written and the run's `factory-logs/` record committed on its
   branch (`chore(factory): crashed run record`), then the factory checks out the default branch. If checkout
   refuses (the Decisions feed then shows the command): `git stash -u` then `git checkout main`. Re-running the same
   command is safe: it starts a new `automind/run-*` branch from the default branch (earlier run branches are left
   untouched). **Re-submit any change request already received** (the new run starts from the problem statement).
 - Refusal "uncommitted changes": run `git stash -u` (or commit) in the repo, then rerun.
 - Refusal "on the factory branch automind/...": `git checkout main` (the default branch), then rerun.
-- Reports not arriving: see `.factory/reports.jsonl` and the Decisions feed (failures are logged, never fatal).
+- Reports not arriving: see `factory-logs/reports.jsonl` and the Decisions feed (failures are logged, never fatal).
 - Show what happened afterwards: `python automind.py replay <repo> --ui`.
 - Deadline (150 min) reached: the factory stops starting tasks, accepts what is merged and reports the result:
   DONE if every acceptance criterion is met by then, otherwise PARTIAL.
@@ -273,12 +273,20 @@ Recovery:
 
 | Criterion | Where it is visible |
 |---|---|
-| The feature works | Dashboard banner status and Accept stage (`.factory/acceptance.md`); merged task PRs; the repo's own tests in REPORT.md |
-| Code standards | Lint and standards gates in each task's Decisions; reviews in `.factory/reviews/`; applicable standards in REPORT.md |
+| The feature works | Dashboard banner status and Accept stage (`factory-logs/acceptance.md`); merged task PRs; the repo's own tests in REPORT.md |
+| Code standards | Lint and standards gates in each task's Decisions; reviews in `factory-logs/reviews/`; applicable standards in REPORT.md |
 | Autonomy | Human inputs box (empty) and REPORT.md "human inputs"; no gates waiting for a person |
-| Clear handoffs | `.factory/01-codebase.md`, `02-spec.md`, `tasks.json`/`tasks.md`, `reviews/`, `changes/`, committed in git |
+| Clear handoffs | `factory-logs/01-codebase.md`, `02-spec.md`, `tasks.json`/`tasks.md`, `reviews/`, `changes/`, committed in git |
 | Tests its own work | Baseline counts at Scout, per-task test gate, final run in REPORT.md; "no new failures" rule |
 | Reads the codebase first | Scout is the first stage; `01-codebase.md` and `codebase.json` |
 | Tokens and time | Metrics bar (tokens per role, cost, elapsed), REPORT.md totals, `llm_usage` events |
 | Observability and gates | Stage row, task board, event stream, `reports.jsonl`, replay; gates run before the AI review |
 | Change request | Change requests panel, `changes/CR-<n>.md`, updated spec and task board |
+
+## Buildathon day rules (built in)
+
+- The factory works on `main`: each task is merged and pushed as it finishes, under the git name "AutoMind Factory".
+- Logs and prompts go to `factory-logs/`; Deliver writes `FACTORY.md` at the repo root.
+- New GitHub issues opened after the start are picked up as change requests.
+- Reporting: Setup page → Report URL `http://SERVER:8787/v1/events` plus the Team token (saved as `FACTORY_TOKEN` in `.env`).
+- Before starting: `~/.npmrc` with the npm.therixai.com token, `npx playwright install chromium`, Docker running.

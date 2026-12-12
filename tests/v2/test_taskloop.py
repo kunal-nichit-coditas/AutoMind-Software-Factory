@@ -15,7 +15,7 @@ GOOD_EDIT = {"calc.py": MUL_CODE, "test_mul.py": MUL_TEST}
 
 
 def saved_status(repo, task_id="T01"):
-    tasks = json.loads((repo / ".factory/tasks.json").read_text(encoding="utf-8"))
+    tasks = json.loads((repo / "factory-logs/tasks.json").read_text(encoding="utf-8"))
     return next(t["status"] for t in tasks if t["id"] == task_id)
 
 
@@ -24,8 +24,8 @@ def branches(repo):
 
 
 def tree_is_clean(repo):
-    """Nothing changed outside `.factory/` (the factory's own notes may still be uncommitted)."""
-    status = git(["status", "--porcelain", "-uall", "--", ".", ":(exclude).factory"], repo)
+    """Nothing changed outside `factory-logs/` (the factory's own notes may still be uncommitted)."""
+    status = git(["status", "--porcelain", "-uall", "--", ".", ":(exclude)factory-logs"], repo)
     return status == ""
 
 
@@ -36,7 +36,7 @@ def test_branch_name():
 def test_build_instructions_has_everything_the_coder_needs():
     text = build_instructions(make_task(), make_info(), "")
     for part in ("Add a mul(a, b) function.", "AC1: mul(2, 3) == 6", "calc.py", "test_mul in test_mul.py",
-                 "snake_case functions", "Follow the existing style", "add or update tests", ".factory/"):
+                 "snake_case functions", "Follow the existing style", "add or update tests", "factory-logs/"):
         assert part in text, part
     assert "Previous attempt" not in text
     again = build_instructions(make_task(), make_info(), "tests failed: test_mul")
@@ -60,8 +60,8 @@ def test_happy_path_merges_and_marks_done(tmp_path):
     log = git(["log", "--format=%s", run.integration_branch], repo)
     assert "feat(task-01): Add mul" in log
     assert "automind/task-01-add-mul" not in branches(repo)
-    assert (repo / ".factory/reviews/T01-1.md").exists()
-    assert git(["ls-files", ".factory/reviews/T01-1.md"], repo)  # the factory's notes ship with the task
+    assert (repo / "factory-logs/reviews/T01-1.md").exists()
+    assert git(["ls-files", "factory-logs/reviews/T01-1.md"], repo)  # the factory's notes ship with the task
     title, body = next((c[3], c[4]) for c in github.calls if c[0] == "open_pr")
     assert title == "feat(task-01): Add mul"
     for part in ("Add a mul(a, b) function.", "AC1", "calc.py", "test_mul.py", "Gates", "APPROVE", "Meets AC1."):
@@ -117,7 +117,7 @@ def test_review_changes_then_rework_then_approve(tmp_path):
     status = run_task(run, make_task(), engine, make_info(), run.integration_branch, None)
     assert status == "done" and len(reviewer.calls) == 2
     assert "mul must reject strings" in engine.calls[1][1]
-    assert (repo / ".factory/reviews/T01-2.md").exists()
+    assert (repo / "factory-logs/reviews/T01-2.md").exists()
     assert "_checked" in (repo / "calc.py").read_text(encoding="utf-8")
 
 
@@ -146,7 +146,7 @@ def test_failing_task_leaves_integration_branch_untouched(tmp_path):
     assert "def mul" not in (repo / "calc.py").read_text(encoding="utf-8")
     assert reviewer.calls == [] and len(engine.calls) == 2
     assert events(repo, "task_finished")[-1]["status"] == "failed"
-    assert (repo / ".factory/events.jsonl").exists()  # the factory's own files survive the cleanup
+    assert (repo / "factory-logs/events.jsonl").exists()  # the factory's own files survive the cleanup
 
 
 def test_engine_failure_counts_as_an_attempt(tmp_path):
@@ -176,8 +176,8 @@ def test_two_tasks_in_a_row_build_on_each_other(tmp_path):
 def test_event_log_is_never_committed_with_a_task(tmp_path):
     run, repo, _ = make_run(tmp_path, {"review": [APPROVE]})
     run_task(run, make_task(), FakeEngine({"T01": [GOOD_EDIT]}), make_info(), run.integration_branch, None)
-    assert git(["ls-files", ".factory/events.jsonl"], repo) == ""
-    assert git(["ls-files", ".factory/tasks.md", ".factory/reviews"], repo)  # other notes are committed
+    assert git(["ls-files", "factory-logs/events.jsonl"], repo) == ""
+    assert git(["ls-files", "factory-logs/tasks.md", "factory-logs/reviews"], repo)  # other notes are committed
 
 
 def test_crash_during_commit_fails_the_task_cleanly(tmp_path, monkeypatch):

@@ -96,6 +96,13 @@
       <input type="text" id="report-url" autocomplete="off" spellcheck="false"></label>
     <label class="field">Team name
       <input type="text" id="report-team" autocomplete="off"></label>
+    <label class="field">Team token <span class="hint">(sent as "Authorization: Bearer …"; saved to .env as FACTORY_TOKEN)</span>
+      <input type="password" id="report-token" autocomplete="off" spellcheck="false" placeholder="paste to set or replace"></label>
+    <div class="actions">
+      <button class="btn quiet" type="button" id="report-savetoken">Save token</button>
+      <span>Token: </span><span id="report-tokenstate" class="badge no">not set</span>
+    </div>
+    <p id="report-tokennote" class="note"></p>
 
     <h2 style="margin-top:22px"><span class="step">3</span>Save and test</h2>
     <div class="actions">
@@ -230,6 +237,22 @@ async function saveKey(prefix) {
   }
 }
 
+async function saveToken() {
+  const value = $("report-token").value;
+  if (!value.trim()) { setNote("report-tokennote", "Paste the team token first.", "error"); return false; }
+  try {
+    const reply = await postJSON("/api/setup/key", { key_env: "FACTORY_TOKEN", value });
+    $("report-token").value = "";  // never kept on the page
+    $("report-tokenstate").textContent = reply.key_present ? "token set ✓" : "not set";
+    $("report-tokenstate").className = "badge " + (reply.key_present ? "ok" : "no");
+    setNote("report-tokennote", "Saved to .env.", "ok");
+    return true;
+  } catch (error) {
+    setNote("report-tokennote", "Not saved: " + error.message, "error");
+    return false;
+  }
+}
+
 /* ------------------------------------------------------------ settings */
 
 function readSettings() {
@@ -265,6 +288,8 @@ function fill(v) {
   $("more-backups").textContent = "Further backups from the settings file are kept after this one: " + more.join(", ");
   $("report-url").value = v.report.url || "";
   $("report-team").value = v.report.team || "";
+  $("report-tokenstate").textContent = v.report.token_set ? "token set ✓" : "not set";
+  $("report-tokenstate").className = "badge " + (v.report.token_set ? "ok" : "no");
   rememberKeys();
   showKeyState("primary"); showKeyState("backup");
   savedForm = v.config_exists && !v.config_error ? formKey() : null;
@@ -280,6 +305,7 @@ async function load() {
 $("use-backup").addEventListener("change", () => { $("backup-box").hidden = !$("use-backup").checked; updateStart(); });
 for (const id of ["report-url", "report-team"]) $(id).addEventListener("input", updateStart);
 
+$("report-savetoken").addEventListener("click", saveToken);
 $("save").addEventListener("click", async () => {
   $("save").disabled = true;
   try {

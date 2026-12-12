@@ -12,7 +12,7 @@ the LLM thinks, our Python code acts (git, tests, gates, counting, deciding).
                                         +-- CHANGE REQUEST: update spec, replan the rest <------+ (checked before every task)
 ```
 
-## Stations and the handoff files (all in `<repo>/.factory/`, committed on the run branch)
+## Stations and the handoff files (all in `<repo>/factory-logs/`, committed on the run branch)
 
 | Station | Module | Output |
 |---|---|---|
@@ -39,7 +39,7 @@ default branch is only touched by the final PR.
 
 ## Change requests
 
-Sent from the dashboard form, `automind.py change-request`, a file in `.factory/inbox/` or a polled URL. A running
+Sent from the dashboard form, `automind.py change-request`, a file in `factory-logs/inbox/` or a polled URL. A running
 task finishes; the CR is applied before the next task: the spec is updated, done tasks are kept, pending ones are
 edited, cancelled or added. Everything is recorded in `changes/` and the events.
 
@@ -51,12 +51,12 @@ prompts include them; the standards gate rejects a task that adds a banned depen
 
 ## Observability
 
-- **Events**: one append-only `.factory/events.jsonl` (task, gate, PR, CR, human input, `llm_usage`, report events).
+- **Events**: one append-only `factory-logs/events.jsonl` (task, gate, PR, CR, human input, `llm_usage`, report events).
 - **Metrics**: derived only from events (`v2/metrics.py`): stage, tasks, commits, tests, tokens per role, cost, time.
 - **Usage proxy**: every model call, ours and Aider's, goes through a localhost proxy (`v2/usage_proxy.py`) that records
   exact token counts.
 - **Reporter**: posts the metrics to `[report] url` on a timer and on key events (`v2/reporter.py`, payload shape in
-  `report_payload()`); copies in `.factory/reports.jsonl`; failures never stop the run.
+  `report_payload()`); copies in `factory-logs/reports.jsonl`; failures never stop the run.
 - **Dashboard and replay**: `--ui` shows stages, task board, metrics, CR form; `replay` re-plays a finished run with no models.
 
 ## Security choices
@@ -64,7 +64,7 @@ prompts include them; the standards gate rejects a task that adds a banned depen
 - API keys reach models only through the proxy: they are passed in the environment, never on a command line or in a file
   that is committed, and error text is redacted.
 - `.env` and `.env.*` files are never staged or committed.
-- Protected paths (`.factory/`, `.github/`, lockfiles, test-runner config) are reverted if a task touches them.
+- Protected paths (`factory-logs/`, `.github/`, lockfiles, test-runner config) are reverted if a task touches them.
 - The reporter's auth header is never written to `reports.jsonl` and is not forwarded on redirects.
 - The dashboard binds to localhost only and accepts only same-origin JSON posts.
 - Still: generated code runs on your machine, and there is no sandbox.

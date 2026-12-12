@@ -234,7 +234,7 @@ def test_replay_with_ui_serves_the_recorded_run(cli, tmp_path, monkeypatch):
     assert seen["state"]["replay"] is True and seen["state"]["running"] is False
     events = seen["events?since=0"]["events"]
     assert events[0]["replay"] is True and "run_finished" in [e["type"] for e in events]
-    assert "mul" in seen["file?path=02-spec.md"]["content"]  # read from .factory/
+    assert "mul" in seen["file?path=02-spec.md"]["content"]  # read from factory-logs/
     assert seen["metrics"]["status"] == "DONE"
     assert seen["late change request"] == 409  # a replay takes no change requests
 
@@ -271,7 +271,7 @@ def test_ctrl_c_during_a_ui_run_reports_interrupted(cli, tmp_path, monkeypatch, 
 def test_replay_shows_the_problem_statement(cli, tmp_path, monkeypatch):
     assert automind.main(["run", "--fake", "--config", str(tmp_path / "none.toml")]) == 0
     repo = tmp_path / "workspaces" / "fake-practice" / "pyrepo"
-    assert (repo / ".factory" / "problem.md").read_text(encoding="utf-8") == automind.FAKE_PROBLEM
+    assert (repo / "factory-logs" / "problem.md").read_text(encoding="utf-8") == automind.FAKE_PROBLEM
     opened, servers, seen = cli
     monkeypatch.setattr("replay.time.sleep", lambda s: None)
     automind.main(["replay", str(repo), "--ui", "--no-browser"])

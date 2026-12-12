@@ -4,7 +4,7 @@
     python automind.py run --repo <git URL or path> --problem <file|URL|text> [--fork] [--config factory.toml]
                            [--ui [--port 8765] [--no-browser]] [--auto] [--fake]
     python automind.py change-request --repo <path> "also support division"
-    python automind.py replay <repo>/.factory [--ui] [--speed 2]
+    python automind.py replay <repo>/factory-logs [--ui] [--speed 2]
 
 With `--ui` the run starts at once and the live dashboard (`ui/automind.html`) follows it in the
 browser; it stays open after the run until Ctrl+C. `ui` opens the Setup & Start page (`ui/setup.html`)
@@ -90,7 +90,7 @@ def looks_like_a_missing_folder(repo: str) -> bool:
 
 def uncommitted_changes(repo: Path) -> bool:
     """True when the repo has work a task's clean-up would throw away (the factory's own folder aside)."""
-    return git(["status", "--porcelain", "--", ".", ":(exclude).factory"], repo, check=False) != ""
+    return git(["status", "--porcelain", "--", ".", ":(exclude)factory-logs"], repo, check=False) != ""
 
 
 # ---------------------------------------------------------------- run
@@ -228,7 +228,7 @@ def print_outcome(repo: Path, status: str) -> None:
     """The final status and where to read this run's report (it is committed on the run's branch)."""
     branches = git(["branch", "--list", "automind/run-*", "--sort=-committerdate", "--format=%(refname:short)"],
                    repo, check=False).splitlines()
-    where = f"git show {branches[0]}:.factory/REPORT.md" if branches else str(repo / ".factory" / "REPORT.md")
+    where = f"git show {branches[0]}:factory-logs/REPORT.md" if branches else str(repo / "factory-logs" / "REPORT.md")
     print(f"Final status: {status}  (report: {where})")
 
 
@@ -371,7 +371,7 @@ def dashboard_metrics(dash, settings: Settings) -> dict:
 
 
 def read_task_list(factory_dir: Path | None) -> list[Task] | None:
-    """The tasks in `.factory/tasks.json` (pending ones included), or None before the plan exists."""
+    """The tasks in `factory-logs/tasks.json` (pending ones included), or None before the plan exists."""
     try:
         return [Task(**item) for item in json.loads((factory_dir / "tasks.json").read_text(encoding="utf-8"))]
     except (OSError, TypeError, ValueError):
@@ -492,12 +492,12 @@ def cmd_change_request(args: argparse.Namespace) -> int:
 def replay_folder(path: Path) -> Path:
     """The folder holding the events to replay: a run folder as given, else the repo's latest run.
 
-    `<repo>` → its live log if there is one, else the newest `.factory/runs/<id>/`.
+    `<repo>` → its live log if there is one, else the newest `factory-logs/runs/<id>/`.
     """
     path = Path(path)
     if (path / "events.jsonl").is_file():
         return path
-    factory = path if path.name == ".factory" else path / ".factory"
+    factory = path if path.name == "factory-logs" else path / "factory-logs"
     if (factory / "events.jsonl").is_file():
         return factory
     runs = sorted((factory / "runs").glob("*/events.jsonl"), key=lambda p: p.stat().st_mtime)
@@ -505,7 +505,7 @@ def replay_folder(path: Path) -> Path:
 
 
 def cmd_replay(args: argparse.Namespace) -> int:
-    """Replay a run's events in the terminal (a run folder, `<repo>/.factory` or the repo may be given)."""
+    """Replay a run's events in the terminal (a run folder, `<repo>/factory-logs` or the repo may be given)."""
     from replay import replay
 
     folder = replay_folder(Path(args.dir))
@@ -528,7 +528,7 @@ def replay_with_dashboard(args: argparse.Namespace, folder: Path) -> int:
     if not (folder / "events.jsonl").is_file():
         print(f"no events.jsonl in {folder} - is it a run folder?")
         return 1
-    # Files (spec, tasks, reviews, ...) are read from the repo's .factory/, also for a runs/<id>/ snapshot.
+    # Files (spec, tasks, reviews, ...) are read from the repo's factory-logs/, also for a runs/<id>/ snapshot.
     factory_dir = folder.parent.parent if folder.parent.name == "runs" else folder
     settings = load_settings(Path(args.config)) if Path(args.config).is_file() else Settings()
     result: dict = {}
@@ -589,9 +589,9 @@ def main(argv: list[str] | None = None) -> int:
 
     replay_cmd = sub.add_parser("replay", help="replay a finished run",
                                 description="Replay a finished run. With --ui the page reads the spec, tasks, "
-                                            "reviews and report from the repo's current .factory/ folder, so "
+                                            "reviews and report from the repo's current factory-logs/ folder, so "
                                             "replaying an older runs/<id>/ snapshot shows the latest run's files.")
-    replay_cmd.add_argument("dir", help="a run folder (<repo>/.factory/runs/<id>), <repo>/.factory or the repo")
+    replay_cmd.add_argument("dir", help="a run folder (<repo>/factory-logs/runs/<id>), <repo>/factory-logs or the repo")
     replay_cmd.add_argument("--ui", action="store_true", help="replay in the dashboard")
     replay_cmd.add_argument("--speed", type=positive_float, default=1.0, help="replay speed (more than 0)")
     replay_cmd.add_argument("--port", type=int, default=config.UI_PORT, help=f"dashboard port (default {config.UI_PORT})")

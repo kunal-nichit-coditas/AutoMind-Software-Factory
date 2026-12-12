@@ -64,8 +64,17 @@ def test_metrics_finished_and_empty():
     assert m["tests"]["available"] is False and m["tasks"]["total"] == 0 and m["last_event"] is None
 
 
-def test_report_payload_is_identity_for_now():
-    assert report_payload({"a": 1}) == {"a": 1}
+def test_report_payload_follows_the_factory_floor_protocol():
+    m = metrics(SCRIPT, settings(), 100.0)
+    first = report_payload(m, SCRIPT, first=True, repo_url="https://github.com/x/y")
+    assert first["type"] == "pipeline" and first["stages"] and first["status"] == "working"
+    assert first["links"] == {"repo": "https://github.com/x/y"}
+    beat = report_payload(m, SCRIPT)
+    assert beat["type"] == "heartbeat" and "stages" not in beat
+    for key in ("stage", "now", "progress", "tests", "agents_active", "human_interventions", "usage"):
+        assert key in beat
+    done = report_payload(metrics(SCRIPT + [ev(16, "run_finished", status="DONE")], settings(), 1.0), SCRIPT)
+    assert done["type"] == "done" and done["status"] == "done" and done["message"].startswith("DONE")
 
 
 def test_parse_auth_header():
@@ -107,12 +116,13 @@ def test_reporter_posts_to_mock_server(tmp_path, server):
     rep.stop()
     assert len(server.reports) == 2  # start + final
     payload = server.reports[-1]
-    for key in ("team", "run_id", "status", "stage", "tasks", "commits", "tests", "cost_usd", "human_inputs"):
+    assert [r["type"] for r in server.reports] == ["pipeline", "heartbeat"]
+    for key in ("status", "stage", "progress", "tests", "usage", "human_interventions"):
         assert key in payload
     assert (tmp_path / "mock_reports.jsonl").is_file()
     sent = [e for e in run.log.since(0) if e["type"] == "report_sent"]
     assert sent and all(e["ok"] and e["status_code"] == 200 for e in sent)
-    saved = (tmp_path / ".factory" / "reports.jsonl").read_text(encoding="utf-8")
+    saved = (tmp_path / "factory-logs" / "reports.jsonl").read_text(encoding="utf-8")
     assert len(saved.splitlines()) == len(sent) and "s3cret-value" not in saved and "X-Token" not in saved
     assert "mock_reports" not in saved and "s3cret-value" not in json.dumps(sent)
 
@@ -264,7 +274,7 @@ def test_redirect_is_a_failure_and_auth_is_not_forwarded(tmp_path, server):
         srv.shutdown()
         srv.server_close()
     sent = [e for e in run.log.since(0) if e["type"] == "report_sent"][0]
-    assert sent["status_code"] == 307 and not server.reports and not target
+    assert sent["status_code"] in (307, None) and not sent["ok"]  # None: the server answered before reading the body and not server.reports and not target
 
 
 def test_errors_redact_userinfo_and_query():

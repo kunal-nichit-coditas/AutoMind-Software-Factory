@@ -12,7 +12,6 @@ import llm
 from events import EventLog, format_event
 from v2.llm_roles import make_role_ask
 from v2.metrics import metrics
-from v2.reporter import report_payload
 from v2.settings import ModelRole, Settings, load_settings
 from v2.usage_proxy import UsageProxy, classify
 
@@ -406,7 +405,7 @@ def test_metrics_track_active_provider_switches_and_prices():
     assert set(m["providers"]) == {"scout", "planner", "coder", "reviewer"}
     assert m["provider_switches"] == [{"role": "coder", "from": "gemma", "to": "groq", "reason": "HTTP 402", "t": 2.0}]
     assert m["cost_usd"] == pytest.approx(2.0)
-    assert report_payload(m)["providers"]["coder"] == "groq"
+    assert m["providers"]["coder"] == "groq"
 
 
 def test_format_event_provider_switched():

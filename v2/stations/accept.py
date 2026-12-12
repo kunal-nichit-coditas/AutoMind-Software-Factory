@@ -141,7 +141,7 @@ def accept(run: RunV2, spec: str, info: CodebaseInfo, integration: str, default:
     # --- 3. The reviewer checks every acceptance criterion against the whole diff ----------------
     spec = label_acceptance_criteria(spec)
     ids = ac_ids(spec)
-    change = diff(run.repo, default, max_chars=DIFF_CHARS, skip=".factory")
+    change = diff(run.repo, default, max_chars=DIFF_CHARS, skip="factory-logs")
     prompt = (f"## Spec\n{spec}\n\n## Tests\n{result.test_summary} (ok: {result.tests_ok})\n"
               f"## Lint\n{'ok' if result.lint_ok else 'worse than at baseline'}\n\n"
               f"## Criteria to judge\n{', '.join(ids) or '(none found)'}\n\n"

@@ -102,21 +102,47 @@ def _read(path: Path) -> str:
         return ""
 
 
+COMPOSE_FILES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+DB_SCRIPTS = ("db:reset", "db:setup", "db:migrate", "db:seed")          # the first one found prepares the database
+CHECK_SCRIPTS = (("lint",), ("typecheck", "type-check", "check-types", "types", "tsc"), ("build",))
+
+
 def _detect_node(repo: Path) -> dict:
+    """npm / pnpm / yarn commands. With a Docker Compose file the database is started (and prepared with the
+    first db:* script) as part of install, because API tests need it. Lint, typecheck and build are one gate."""
     try:
-        scripts = json.loads(_read(repo / "package.json")).get("scripts") or {}
+        package = json.loads(_read(repo / "package.json"))
+        scripts = package.get("scripts") or {}
+        manager = str(package.get("packageManager") or "")
     except (ValueError, AttributeError):
-        scripts = {}
+        scripts, manager = {}, ""
     if not isinstance(scripts, dict):
         scripts = {}
+    if (repo / "pnpm-lock.yaml").exists() or manager.startswith("pnpm"):
+        tool, install = "pnpm", "pnpm install --frozen-lockfile" if (repo / "pnpm-lock.yaml").exists() else "pnpm install"
+    elif (repo / "yarn.lock").exists() or manager.startswith("yarn"):
+        tool, install = "yarn", "yarn install"
+    else:
+        tool, install = "npm", "npm ci" if (repo / "package-lock.json").exists() else "npm install"
+    steps = [install]
+    if any((repo / name).exists() for name in COMPOSE_FILES):
+        steps.append("docker compose up -d --wait")
+        db_script = next((name for name in DB_SCRIPTS if name in scripts), "")
+        if db_script:
+            steps.append(f"{tool} run {db_script}")
     test = scripts.get("test", "")
     if not isinstance(test, str):
         test = ""
     has_test = bool(test) and NPM_STUB not in test
+    checks = []
+    for names in CHECK_SCRIPTS:
+        found = next((name for name in names if name in scripts), "")
+        if found:
+            checks.append(f"{tool} run {found}")
     return {
-        "install": "npm ci" if (repo / "package-lock.json").exists() else "npm install",
-        "test": "npm test" if has_test else "",
-        "lint": "npm run lint" if "lint" in scripts else "",
+        "install": " && ".join(steps),
+        "test": f"{tool} test" if has_test else "",
+        "lint": " && ".join(checks),
     }
 
 
