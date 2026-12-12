@@ -78,6 +78,14 @@ def _tail(text: str) -> str:
     return text if len(text) <= OUTPUT_TAIL else "...\n" + text[-OUTPUT_TAIL:]
 
 
+LOCKFILES = ("package-lock.json", "yarn.lock", "pnpm-lock.yaml")
+
+
+def _unfrozen(install: str) -> str:
+    """The install command allowed to update the lockfile (a task added a dependency)."""
+    return install.replace(" --frozen-lockfile", "").replace("npm ci", "npm install").replace(" --immutable", "")
+
+
 def run_gates(run: RunV2, task: Task, info: CodebaseInfo, base: str) -> GateResult:
     """Check the task's uncommitted change against `base` (the commit the task branch started from)."""
     exclude_locally(run.repo, TOOL_CACHES)
@@ -85,7 +93,9 @@ def run_gates(run: RunV2, task: Task, info: CodebaseInfo, base: str) -> GateResu
 
     # --- Gate 1: protected paths are put back the way they were --------------------------------
     changed = changed_files(run.repo)
-    result.protected_touched = [p for p in changed if is_protected(p, task)]
+    manifest_changed = any(PurePosixPath(p).name == "package.json" for p in changed)
+    result.protected_touched = [p for p in changed if is_protected(p, task)
+                                and not (manifest_changed and PurePosixPath(p).name in LOCKFILES)]
     if result.protected_touched:
         revert_paths(run.repo, base, result.protected_touched)
         for path in result.protected_touched:
@@ -98,6 +108,12 @@ def run_gates(run: RunV2, task: Task, info: CodebaseInfo, base: str) -> GateResu
         return _finish(run, task, result, "no changes")
 
     problems = []
+    if manifest_changed and info.commands.get("install"):  # a new dependency: install it (lockfile updated)
+        install = _unfrozen(info.commands["install"])
+        res = run_cmd(install, run.repo, run.settings.timeouts.install_s)
+        run.log.emit("decision", text=f"{task.id}: package.json changed → reinstalled ({'ok' if res.ok else 'FAILED'})")
+        if not res.ok:
+            problems.append(f"Install failed after the package.json change (`{install}`):\n{_tail(res.output)}")
     if result.protected_touched:
         problems.append("These paths are protected and were reverted; do not edit them: "
                         + ", ".join(result.protected_touched))
