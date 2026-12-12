@@ -255,3 +255,10 @@ def test_tool_env_defaults_for_pnpm11_and_utf8(monkeypatch):
     monkeypatch.setenv("PYTHONIOENCODING", "latin-1")  # the user's own value wins
     env = safe_environ()
     assert env["pnpm_config_strict_dep_builds"] == "false" and env["PYTHONIOENCODING"] == "latin-1"
+
+
+def test_vitest_counts_with_colour_codes():
+    from v2.commands import parse_test_counts
+    out = ("\x1b[2m Test Files \x1b[22m \x1b[1m\x1b[32m1 passed\x1b[39m\x1b[22m\x1b[90m (1)\x1b[39m\n"
+           "\x1b[2m      Tests \x1b[22m \x1b[1m\x1b[31m1 failed\x1b[39m\x1b[22m | \x1b[1m\x1b[32m2 passed\x1b[39m\x1b[22m (3)\n")
+    assert parse_test_counts(out) == (2, 1)
