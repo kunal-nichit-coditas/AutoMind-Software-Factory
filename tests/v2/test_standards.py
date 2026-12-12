@@ -85,10 +85,10 @@ def test_load_standards_skips_bad_files_with_a_decision(tmp_path):
 
 def test_shipped_standards_parse():
     found = {s.id: s for s in load_standards(config.ROOT / "standards")}
-    assert {"potato-auth", "sunset-ui"} <= set(found)
-    assert "potato.coditas.org" in found["potato-auth"].required_text
-    assert "@mui/material" in found["sunset-ui"].violation_deps
-    assert "Login with Coditas" in found["potato-auth"].guidance
+    assert {"sso-auth", "ui-library"} <= set(found)
+    assert "sso.example.com" in found["sso-auth"].required_text
+    assert "@mui/material" in found["ui-library"].violation_deps
+    assert "Login with SSO" in found["sso-auth"].guidance
 
 
 def test_standards_dir_is_relative_to_the_factory_root(tmp_path):
@@ -106,11 +106,11 @@ def test_settings_standards_section(tmp_path):
 
 # ------------------------------------------------------------------ detection
 
-def test_node_repo_with_login_gets_potato_and_sunset(tmp_path):
+def test_node_repo_with_login_gets_sso_and_ui(tmp_path):
     repo = node_login_repo(tmp_path)
     standards = load_standards(config.ROOT / "standards")
     files = git(["ls-files"], repo).splitlines()
-    assert detect_applicable(standards, repo, files) == ["potato-auth", "sunset-ui"]
+    assert detect_applicable(standards, repo, files) == ["sso-auth", "ui-library"]
 
 
 def test_python_repo_without_auth_markers_gets_none(tmp_path):
@@ -123,24 +123,24 @@ def test_problem_text_can_trigger_a_standard(tmp_path):
     repo = make_python_repo(tmp_path)
     files = git(["ls-files"], repo).splitlines()
     standards = load_standards(config.ROOT / "standards")
-    assert detect_applicable(standards, repo, files, "Add a login page") == ["potato-auth"]
+    assert detect_applicable(standards, repo, files, "Add a login page") == ["sso-auth"]
 
 
 def test_scout_records_standards_and_baseline_violations(tmp_path):
     repo = node_login_repo(tmp_path, {"package.json": '{"dependencies": {"react": "18", "keycloak-js": "4"}}\n'})
     folder = make_dir(tmp_path)
-    for src in ("potato-auth", "sunset-ui"):
+    for src in ("sso-auth", "ui-library"):
         (folder / f"{src}.md").write_text((config.ROOT / "standards" / f"{src}.md").read_text(encoding="utf-8"),
                                           encoding="utf-8", newline="\n")
     llm = FakeLLM({"scout": ["## Overview\nx\n## Conventions\ny\n"]})
     run = RunV2.create(repo, settings_for(folder), {"scout": llm}, echo=False, run_id="S")
     info = scout(run, None, "Add login")
-    assert info.standards == ["potato-auth", "sunset-ui"]
+    assert info.standards == ["sso-auth", "ui-library"]
     saved = json.loads((repo / "factory-logs/codebase.json").read_text(encoding="utf-8"))
-    assert saved["standards"] == ["potato-auth", "sunset-ui"]
+    assert saved["standards"] == ["sso-auth", "ui-library"]
     notes = (repo / "factory-logs/01-codebase.md").read_text(encoding="utf-8")
     assert "## Project standards" in notes and "keycloak-js" in notes and "already" in notes
-    assert "potato.coditas.org" in notes  # required text reported (as missing)
+    assert "sso.example.com" in notes  # required text reported (as missing)
 
 
 def test_disabled_standards_detect_nothing(tmp_path):
@@ -152,39 +152,39 @@ def test_disabled_standards_detect_nothing(tmp_path):
 
 # ------------------------------------------------------------------ the gate
 
-def potato_run(tmp_path, repo=None):
+def sso_run(tmp_path, repo=None):
     """A run on the node login repo with the shipped standards applicable."""
     repo = repo or node_login_repo(tmp_path)
     run, repo, reviewer = make_run(tmp_path, {"review": ["VERDICT: APPROVE"]}, repo=repo)
     info = make_info(commands={"install": "", "test": "", "lint": ""}, tests_available=False,
-                     standards=["potato-auth", "sunset-ui"])
+                     standards=["sso-auth", "ui-library"])
     return run, repo, info, reviewer
 
 
 def test_gate_fails_when_a_task_adds_a_login_library(tmp_path):
-    run, repo, info, _ = potato_run(tmp_path)
+    run, repo, info, _ = sso_run(tmp_path)
     base = head(repo)
     write(repo, "package.json", '{"name": "app", "dependencies": {"react": "18", "keycloak-js": "^4.0.0"}}\n')
     result = run_gates(run, make_task(files_to_edit=["package.json"], no_test=True), info, base)
     assert not result.ok and not result.standards_ok
-    assert "potato-auth" in result.output and "keycloak-js" in result.output and "package.json" in result.output
+    assert "sso-auth" in result.output and "keycloak-js" in result.output and "package.json" in result.output
     assert "standards FAILED" in result.summary
 
 
 def test_gate_fails_on_a_ui_library_and_on_violation_text(tmp_path):
-    run, repo, info, _ = potato_run(tmp_path)
+    run, repo, info, _ = sso_run(tmp_path)
     base = head(repo)
     write(repo, "package.json", '{"name": "app", "dependencies": {"react": "18", "@mui/material": "5"}}\n')
     write(repo, "src/check.js", "if (bcrypt.compare(pw, hash)) ok();\n")
     result = run_gates(run, make_task(files_to_edit=["package.json", "src/check.js"], no_test=True), info, base)
     assert not result.ok
-    assert "sunset-ui" in result.output and "@mui/material" in result.output
+    assert "ui-library" in result.output and "@mui/material" in result.output
     assert "bcrypt.compare(" in result.output and "src/check.js" in result.output
 
 
 def test_gate_passes_on_pre_existing_violations(tmp_path):
     repo = node_login_repo(tmp_path, {"package.json": '{"dependencies": {"react": "18", "keycloak-js": "4"}}\n'})
-    run, repo, info, _ = potato_run(tmp_path, repo)
+    run, repo, info, _ = sso_run(tmp_path, repo)
     base = head(repo)
     write(repo, "src/other.js", "export const other = 1;\n")
     result = run_gates(run, make_task(files_to_edit=["src/other.js"], no_test=True), info, base)
@@ -192,7 +192,7 @@ def test_gate_passes_on_pre_existing_violations(tmp_path):
 
 
 def test_gate_ignores_standards_that_do_not_apply(tmp_path):
-    run, repo, info, _ = potato_run(tmp_path)
+    run, repo, info, _ = sso_run(tmp_path)
     info.standards = []
     base = head(repo)
     write(repo, "package.json", '{"dependencies": {"keycloak-js": "4"}}\n')
@@ -256,8 +256,8 @@ def test_markers_are_whole_words_and_two_are_needed(tmp_path):
     one = _commit_repo(tmp_path / "one", {"app.py": "# the author wrote a login helper\n"})
     assert detect_applicable(standards, one, ["app.py"]) == []  # one marker only; "author" is not "auth"
     two = _commit_repo(tmp_path / "two", {"app.py": "# login with oauth\n"})
-    assert detect_applicable(standards, two, ["app.py"]) == ["potato-auth"]
-    assert detect_applicable(standards, one, ["app.py"], "Add auth") == ["potato-auth"]  # a mention is enough
+    assert detect_applicable(standards, two, ["app.py"]) == ["sso-auth"]
+    assert detect_applicable(standards, one, ["app.py"], "Add auth") == ["sso-auth"]  # a mention is enough
 
 
 def test_guidance_budget_and_clean_cut():
@@ -329,13 +329,13 @@ def test_guidance_in_spec_and_plan_prompts(tmp_path):
 # ------------------------------------------------------------------ REPORT
 
 def test_report_lists_applicable_standards_and_required_text(tmp_path):
-    repo = node_login_repo(tmp_path, {"src/auth.js": "const host = 'https://potato.coditas.org';\n"})
+    repo = node_login_repo(tmp_path, {"src/auth.js": "const host = 'https://sso.example.com';\n"})
     run, repo, _ = make_run(tmp_path, repo=repo)
-    run.save("codebase.json", json.dumps({"standards": ["potato-auth", "sunset-ui"]}))
+    run.save("codebase.json", json.dumps({"standards": ["sso-auth", "ui-library"]}))
     report = build_report(run, "DONE", "p", "", [], None, 1)
     assert "## Project standards" in report
-    assert "potato-auth" in report and "potato.coditas.org" in report and "found" in report
-    assert "sunset-ui" in report
+    assert "sso-auth" in report and "sso.example.com" in report and "found" in report
+    assert "ui-library" in report
 
 
 def test_report_without_standards_says_none(tmp_path):
@@ -371,19 +371,19 @@ def test_requested_terms_finds_deps_and_texts_named_in_the_problem():
     from v2.standards import requested_terms
     standards = load_standards(config.ROOT / "standards")
     found = requested_terms(standards, "Add login with Keycloak: use keycloak-js and @mui/material for the form.")
-    assert found == {"potato-auth": ["keycloak-js"], "sunset-ui": ["@mui/material"]}
+    assert found == {"sso-auth": ["keycloak-js"], "ui-library": ["@mui/material"]}
     assert requested_terms(standards, "Add a login page.") == {}
 
 
 def test_gate_lets_a_requested_term_through_but_still_blocks_others(tmp_path):
     from v2.standards import guidance_for
-    run, repo, info, _ = potato_run(tmp_path)
-    info.advisory = {"potato-auth": ["keycloak-js"]}
+    run, repo, info, _ = sso_run(tmp_path)
+    info.advisory = {"sso-auth": ["keycloak-js"]}
     base = head(repo)
     write(repo, "package.json", '{"name": "app", "dependencies": {"react": "18", "keycloak-js": "^4.0.0"}}\n')
     assert run_gates(run, make_task(files_to_edit=["package.json"], no_test=True), info, base).standards_ok
     write(repo, "src/check.js", "if (bcrypt.compare(pw, hash)) ok();\n")
     result = run_gates(run, make_task(files_to_edit=["package.json", "src/check.js"], no_test=True), info, base)
     assert not result.standards_ok and "bcrypt.compare(" in result.output and "keycloak-js" not in result.output
-    assert "advisory only" in guidance_for(info, run.settings) and "`keycloak-js` (potato-auth)" in guidance_for(
+    assert "advisory only" in guidance_for(info, run.settings) and "`keycloak-js` (sso-auth)" in guidance_for(
         info, run.settings)

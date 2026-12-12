@@ -48,7 +48,7 @@ python tools/mock_report_server.py
 Open http://127.0.0.1:9900 (latest report per team, refreshes every 5 s). In `factory.toml` set
 `[report] url = "http://127.0.0.1:9900/report"` (leave `auth_header` blank; no `[commands]` overrides needed).
 
-Terminal 2, the run (use `practice-js` and the `-js` files for the Node repo, which also exercises the Potato standard):
+Terminal 2, the run (use `practice-js` and the `-js` files for the Node repo, which also exercises the SSO standard):
 
 ```
 python automind.py run --repo workspaces/practice-py --problem rehearsal/problem-py.md --ui
@@ -224,13 +224,13 @@ Morning (once the protocol and endpoints are shared):
    request body; currently it sends the metrics as they are). Set the report URL, team and auth header
    (`"Header-Name: value"`) on the page or in `[report]`. Test with the mock server first (change the mock only if
    you must).
-3. If you obtained the Sunset UI docs: fill the TODOs in `standards/sunset-ui.md` and set its `required_text`.
+3. If you obtained the Company UI docs: fill the TODOs in `standards/ui-library.md` and set its `required_text`.
 4. Run the smoke test (B), then a quick `--repo workspaces/practice-js` run against the mock server.
 
 2-3 pm, when the repo is revealed:
 1. Look at the repo for two minutes before starting:
-   - Standards: decide `[standards] enabled` in `factory.toml` (keep it `true` for Coditas apps; set `false` if the
-     repo has nothing to do with Coditas login/UI). A term the problem statement itself asks for (e.g. a named login
+   - Standards: decide `[standards] enabled` in `factory.toml` (keep it `true` for Company apps; set `false` if the
+     repo has nothing to do with company login/UI). A term the problem statement itself asks for (e.g. a named login
      library) is automatically advisory for that run (decision: `standard <id>: '<term>' requested by the problem → advisory`).
    - Commands: Scout detects install/test/lint. For Python with `uv` on PATH it builds the repo's own `.venv`
      (Python 3.12). If detection is wrong (or the repo needs something special), override in `factory.toml`:
@@ -289,4 +289,4 @@ Recovery:
 - Logs and prompts go to `factory-logs/`; Deliver writes `FACTORY.md` at the repo root.
 - New GitHub issues opened after the start are picked up as change requests.
 - Reporting: Setup page → Report URL `http://SERVER:8787/v1/events` plus the Team token (saved as `FACTORY_TOKEN` in `.env`).
-- Before starting: `~/.npmrc` with the npm.therixai.com token, `npx playwright install chromium`, Docker running.
+- Before starting: `~/.npmrc` with the npm.example.com token, `npx playwright install chromium`, Docker running.

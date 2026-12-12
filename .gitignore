@@ -10,3 +10,6 @@ mock_reports.jsonl
 runs-input/
 *.toml.bak
 *.toml.orig
+
+# company-specific standards (kept local, not public)
+standards-local/

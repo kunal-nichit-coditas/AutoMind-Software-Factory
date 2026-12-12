@@ -45,7 +45,7 @@ edited, cancelled or added. Everything is recorded in `changes/` and the events.
 
 ## Standards pack
 
-`standards/*.md` hold rules (Potato login, Sunset UI). Scout detects which apply; the spec, plan, coder and reviewer
+`standards/*.md` hold rules (company SSO login, Company UI). Scout detects which apply; the spec, plan, coder and reviewer
 prompts include them; the standards gate rejects a task that adds a banned dependency or text. See
 `standards/README.md`.
 

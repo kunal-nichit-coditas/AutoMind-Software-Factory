@@ -1,7 +1,7 @@
 # Project standards
 
-Markdown files here describe rules every generated change must follow (for Coditas: login through Potato, UI
-from Sunset UI). The factory reads them from this folder (override with `[standards] dir` in `factory.toml`,
+Markdown files here describe rules every generated change must follow (for a company: login through the company SSO provider, UI
+from Company UI). The factory reads them from this folder (override with `[standards] dir` in `factory.toml`,
 relative to the factory root; `enabled = false` switches them off).
 
 ## File format
