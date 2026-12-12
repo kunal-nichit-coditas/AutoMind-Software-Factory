@@ -20,23 +20,30 @@ REPO_MAP_TIMEOUT_S = 120
 AIDER_RUN_MARGIN_S = 120  # an Aider run may take one full request plus this
 CODEBASE_NOTES = "factory-logs/01-codebase.md"
 # UI libraries may ship rules for coding agents inside their package (e.g. <pkg>/agents/llms.txt).
-AGENT_RULE_GLOBS = ("node_modules/@*/*/agents/llms.txt", "node_modules/*/agents/llms.txt",
-                    "*/node_modules/@*/*/agents/llms.txt", "*/*/node_modules/@*/*/agents/llms.txt")
+PACKAGE_GLOBS = ("node_modules/@*/*", "node_modules/*", "*/node_modules/@*/*", "*/*/node_modules/@*/*")
+AGENT_RULE_NAMES = ("llms.txt", "agents/llms.txt", "agents/rules.md")  # read by the coder when a package ships them
 
 
 def agent_rule_files(repo: Path | None) -> list[str]:
-    """Relative paths of agent-rule files shipped inside installed packages (deduplicated by package)."""
+    """Relative paths of agent-rule files shipped inside installed packages that have an `agents/` folder
+    (`llms.txt` at the package root or in `agents/`, plus `agents/rules.md`); deduplicated by package."""
     if repo is None:
         return []
-    found: dict[str, str] = {}
-    for pattern in AGENT_RULE_GLOBS:
+    found: dict[str, list[str]] = {}
+    for pattern in PACKAGE_GLOBS:
         try:
-            for path in Path(repo).glob(pattern):
-                package = "/".join(path.parts[-4:-2])  # @scope/name
-                found.setdefault(package, path.relative_to(repo).as_posix())
+            for package_dir in Path(repo).glob(pattern):
+                package = "/".join(package_dir.parts[-2:]) if package_dir.parts[-2].startswith("@") \
+                    else package_dir.name
+                if package in found or not (package_dir / "agents").is_dir():
+                    continue
+                files = [(package_dir / name).relative_to(repo).as_posix() for name in AGENT_RULE_NAMES
+                         if (package_dir / name).is_file()]
+                if files:
+                    found[package] = files
         except OSError:
             continue
-    return sorted(found.values())
+    return sorted(f for files in found.values() for f in files)
 
 
 @dataclass

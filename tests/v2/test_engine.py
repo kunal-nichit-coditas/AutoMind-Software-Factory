@@ -191,3 +191,17 @@ def test_edit_excludes_once_pins_proxy_and_cleans_up(tmp_path, monkeypatch):
     assert not (repo / "placeholder.py").exists()  # empty placeholder removed after failure
     assert not (tmp_path / "escape.py").exists()
     assert any("outside the repo" in e.get("text", "") for e in events(repo))
+
+
+def test_agent_rule_files_found_at_package_root_and_in_agents(tmp_path):
+    from v2.engine import agent_rule_files
+    ui = tmp_path / "apps/web/node_modules/@acme/ui"
+    (ui / "agents").mkdir(parents=True)
+    (ui / "llms.txt").write_text("rules", encoding="utf-8")
+    (ui / "agents/rules.md").write_text("never restyle", encoding="utf-8")
+    other = tmp_path / "node_modules/plain"
+    other.mkdir(parents=True)
+    (other / "llms.txt").write_text("no agents folder → ignored", encoding="utf-8")
+    assert agent_rule_files(tmp_path) == ["apps/web/node_modules/@acme/ui/agents/rules.md",
+                                          "apps/web/node_modules/@acme/ui/llms.txt"]
+    assert agent_rule_files(None) == []
