@@ -70,9 +70,15 @@ def _execute(popen_args, shell: bool, cwd: Path, timeout: int, env: dict | None)
                      seconds=round(time.time() - start, 2), timed_out=timed_out)
 
 
+# Defaults for every target command and the coder (the user's own environment wins):
+# pnpm 11 fails install (and every `pnpm run`, which re-checks deps) on ignored build scripts such as esbuild's;
+# Aider's console output crashes on a cp1252 Windows console without UTF-8.
+TOOL_ENV = {"pnpm_config_strict_dep_builds": "false", "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+
+
 def safe_environ() -> dict[str, str]:
     """Our environment without anything secret-looking (API keys, tokens): the target's code is not ours."""
-    return {k: v for k, v in os.environ.items() if not any(w in k.upper() for w in SECRET_WORDS)}
+    return {**TOOL_ENV, **{k: v for k, v in os.environ.items() if not any(w in k.upper() for w in SECRET_WORDS)}}
 
 
 def run_cmd(cmd: str, cwd: Path, timeout: int, env: dict | None = None) -> CmdResult:
