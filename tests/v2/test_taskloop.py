@@ -33,6 +33,7 @@ def tree_is_clean(repo):
 
 def test_branch_name():
     assert branch_name(make_task(id="T03", title="Add a Mul() function!")) == "automind/task-03-add-a-mul-function"
+    assert branch_name(make_task(), "20261225-1") == "automind/task-01-add-mul-20261225-1"  # unique per run
 
 
 def test_build_instructions_has_everything_the_coder_needs():
@@ -61,7 +62,7 @@ def test_happy_path_merges_and_marks_done(tmp_path):
     assert "def mul" in (repo / "calc.py").read_text(encoding="utf-8")
     log = git(["log", "--format=%s", run.integration_branch], repo)
     assert "feat(task-01): Add mul" in log
-    assert "automind/task-01-add-mul" not in branches(repo)
+    assert not any(b.startswith("automind/task-") for b in branches(repo))
     assert (repo / "factory-logs/reviews/T01-1.md").exists()
     assert git(["ls-files", "factory-logs/reviews/T01-1.md"], repo)  # the factory's notes ship with the task
     title, body = next((c[3], c[4]) for c in github.calls if c[0] == "open_pr")
@@ -150,7 +151,7 @@ def test_failing_task_leaves_integration_branch_untouched(tmp_path):
     assert status == "failed" and task.status == "failed" and saved_status(repo) == "failed"
     assert head(repo, run.integration_branch) == before
     assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == run.integration_branch
-    assert "automind/task-01-add-mul" not in branches(repo)
+    assert not any(b.startswith("automind/task-") for b in branches(repo))
     assert tree_is_clean(repo)
     assert "def mul" not in (repo / "calc.py").read_text(encoding="utf-8")
     assert reviewer.calls == [] and len(engine.calls) == 2
@@ -217,7 +218,7 @@ def test_merge_failure_after_commit_returns_to_integration(tmp_path, monkeypatch
     assert status == "failed"
     assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == run.integration_branch
     assert head(repo, run.integration_branch) == before and tree_is_clean(repo)
-    assert "automind/task-01-add-mul" not in branches(repo)
+    assert not any(b.startswith("automind/task-") for b in branches(repo))
     assert "could not merge: merge refused" in decisions(repo)
     assert [e["id"] for e in events(repo, "task_started")] == ["T01"]  # the task's events survived
 
@@ -328,3 +329,24 @@ def test_coder_and_pr_see_the_criterion_text(tmp_path):
 def test_instructions_demand_autonomy_and_complete_files():
     text = build_instructions(make_task(), make_info(), "")
     assert "never ask questions" in text and "complete implementation" in text
+
+
+def test_failed_ci_fails_the_task_and_merges_nothing(tmp_path):
+    run, repo, _ = make_run(tmp_path, {"review": [APPROVE]})
+    before = head(repo, run.integration_branch)
+    task, github = make_task(), FakeGitHub(checks="failed")
+    status = run_task(run, task, FakeEngine({"T01": [GOOD_EDIT]}), make_info(), run.integration_branch, github, tasks=[task])
+    assert status == "failed"
+    assert "CI checks failed" in task.notes and "build" in task.notes and "boom" in task.notes
+    assert head(repo, run.integration_branch) == before
+    assert not any(c[0] == "merge_pr" for c in github.calls)
+
+
+def test_ci_settings_reach_integrate_and_a_timeout_is_logged(tmp_path):
+    settings = Settings()
+    settings.git.checks_timeout_s = 7
+    run, repo, _ = make_run(tmp_path, {"review": [APPROVE]}, settings=settings)
+    github = FakeGitHub(checks="timeout")
+    assert run_task(run, make_task(), FakeEngine({"T01": [GOOD_EDIT]}), make_info(), run.integration_branch, github) == "done"
+    assert any(c[0] == "wait_for_checks" and c[2] == 7 for c in github.calls)
+    assert "not verified by CI" in decisions(repo)

@@ -12,7 +12,7 @@ import re
 
 from v2.engine import CodeEngine, EditResult
 from v2.engine import changed_files as engine_changed_files
-from v2.repo import (GitError, GitHub, clean_worktree, commit_all, exclude_locally, git, integrate, revert_paths,
+from v2.repo import (ChecksFailed, GitError, GitHub, clean_worktree, commit_all, exclude_locally, git, integrate, revert_paths,
                      start_branch, tracked_files, working_change)
 from v2.runctx2 import RunV2
 from v2.standards import guidance_for
@@ -24,6 +24,7 @@ from v2.tasks import Task, save_tasks
 
 REVIEW_IN_PR_CHARS = 1500
 REVIEW_IN_NOTES_CHARS = 400
+CI_LOG_IN_NOTES_CHARS = 600
 REWORK_ATTEMPTS = 2  # edit attempts allowed for one review rework round
 CRASH_NOTE = "crashed"  # a failed task's notes start with this when it crashed (vs. failing its gates)
 
@@ -77,10 +78,11 @@ def task_label(task: Task) -> str:
     return f"task-{int(digits):02d}" if digits else f"task-{task.id.lower()}"
 
 
-def branch_name(task: Task) -> str:
-    """`automind/task-<NN>-<slug>` from the task id and title."""
+def branch_name(task: Task, run_id: str = "") -> str:
+    """`automind/task-<NN>-<slug>-<run id>`. The run id keeps a branch left on the remote by an earlier run
+    (e.g. its CI failed) from blocking this run's push, which would skip the pull request and its CI."""
     slug = re.sub(r"[^a-z0-9]+", "-", task.title.lower()).strip("-")[:40].strip("-") or "task"
-    return f"automind/{task_label(task)}-{slug}"
+    return f"automind/{task_label(task)}-{slug}" + (f"-{run_id}" if run_id else "")
 
 
 def unfinished_feedback(edit: EditResult) -> str:
@@ -117,7 +119,7 @@ def run_task(run: RunV2, task: Task, engine: CodeEngine, info: CodebaseInfo, int
         return "skipped"
 
     exclude_locally(run.repo, LIVE_FILES)  # the live logs stay out of task commits (Deliver copies them)
-    branch = branch_name(task)
+    branch = branch_name(task, run.run_id)
     try:
         _set_status(run, task, tasks, "running")
         outcome = _build_and_merge(run, task, engine, info, integration, github, branch)
@@ -178,9 +180,17 @@ def _build_and_merge(run: RunV2, task: Task, engine: CodeEngine, info: CodebaseI
     commit_all(run.repo, title, exclude=LIVE_FILES)
     body = pr_body(task, files, gate, attempts.count, verdict, review, criteria_text(run, task))
     try:
-        return integrate(run.repo, branch, integration, title, body, github)
+        cfg = run.settings.git
+        outcome = integrate(run.repo, branch, integration, title, body, github, squash=cfg.squash,
+                            wait_for_checks=cfg.wait_for_checks, checks_timeout_s=cfg.checks_timeout_s)
+    except ChecksFailed as exc:
+        raise TaskFailed(f"CI checks failed on {exc.pr_url}: {', '.join(exc.checks) or 'unknown'}. "
+                         f"{exc.log[-CI_LOG_IN_NOTES_CHARS:]}".strip()) from exc
     except GitError as exc:
         raise TaskFailed(f"could not merge: {str(exc)[-300:]}") from exc
+    if outcome.get("error"):  # merged, but something needs attention (push failed, CI not finished, ...)
+        run.log.emit("decision", text=f"{task.id}: {outcome['error']}")
+    return outcome
 
 
 def _review(run: RunV2, task: Task, diff: str, info: CodebaseInfo, gate: GateResult) -> tuple[str, str]:
