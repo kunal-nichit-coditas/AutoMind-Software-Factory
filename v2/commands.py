@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 OUTPUT_LIMIT = 20_000
+SAVED_OUTPUT_LIMIT = 1_000_000  # characters kept when a command's output is saved to a file (it is committed)
 NPM_STUB = "no test specified"  # the default `npm init` test script
 SECRET_WORDS = ("KEY", "TOKEN", "SECRET")  # environment variables named like this never reach target commands
 
@@ -44,8 +45,9 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
-def _execute(popen_args, shell: bool, cwd: Path, timeout: int, env: dict | None) -> CmdResult:
-    """Start the process, wait with a timeout, kill the whole tree on timeout."""
+def _execute(popen_args, shell: bool, cwd: Path, timeout: int, env: dict | None,
+             save_to: Path | None = None) -> CmdResult:
+    """Start the process, wait with a timeout, kill the whole tree on timeout; `save_to` gets the full output."""
     start = time.time()
     try:
         proc = subprocess.Popen(
@@ -53,6 +55,7 @@ def _execute(popen_args, shell: bool, cwd: Path, timeout: int, env: dict | None)
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=(sys.platform != "win32"))
     except OSError as exc:
+        _save_output(save_to, popen_args, f"could not start: {exc}", "")
         return CmdResult(False, None, f"could not start command: {exc}", 0.0, False)
     timed_out = False
     try:
@@ -64,10 +67,19 @@ def _execute(popen_args, shell: bool, cwd: Path, timeout: int, env: dict | None)
             raw, _ = proc.communicate(timeout=5)
         except subprocess.TimeoutExpired:
             raw = b""
-    text = (raw or b"").decode("utf-8", errors="replace")[-OUTPUT_LIMIT:]
+    text = (raw or b"").decode("utf-8", errors="replace")
     code = None if timed_out else proc.returncode
-    return CmdResult(ok=(code == 0), code=code, output=text,
+    _save_output(save_to, popen_args, "timed out" if timed_out else f"exit code {code}", text)
+    return CmdResult(ok=(code == 0), code=code, output=text[-OUTPUT_LIMIT:],
                      seconds=round(time.time() - start, 2), timed_out=timed_out)
+
+
+def _save_output(path: Path | None, command, outcome: str, output: str) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = ANSI.sub("", output.replace("\r\n", "\n"))[-SAVED_OUTPUT_LIMIT:]
+    path.write_text(f"$ {command}\n[{outcome}]\n\n{text}", encoding="utf-8", newline="\n")
 
 
 # Defaults for every target command and the coder (the user's own environment wins):
@@ -81,12 +93,12 @@ def safe_environ() -> dict[str, str]:
     return {**TOOL_ENV, **{k: v for k, v in os.environ.items() if not any(w in k.upper() for w in SECRET_WORDS)}}
 
 
-def run_cmd(cmd: str, cwd: Path, timeout: int, env: dict | None = None) -> CmdResult:
+def run_cmd(cmd: str, cwd: Path, timeout: int, env: dict | None = None, save_to: Path | None = None) -> CmdResult:
     """Run a target-repo shell command (install/test/lint) without our secrets in its environment;
-    combined output (last 20 000 chars); kill the tree on timeout."""
+    combined output (last 20 000 chars, all of it in the file `save_to`); kill the tree on timeout."""
     if not cmd.strip():
         return CmdResult(True, None, "(no command)", 0.0, False)
-    return _execute(cmd, True, cwd, timeout, {**safe_environ(), **(env or {})})
+    return _execute(cmd, True, cwd, timeout, {**safe_environ(), **(env or {})}, save_to)
 
 
 def run_args(args: list[str], cwd: Path, timeout: int, env: dict) -> CmdResult:
@@ -256,6 +268,179 @@ def detect_commands(repo: Path, overrides: dict | None = None) -> dict[str, str]
         if value and key in found:
             found[key] = value
     return found
+
+
+# ------------------------------------------- commands proposed by a model
+#
+# A repaired install/test command is model output that we execute, so everything here is an allowlist: known
+# tools, known subcommands and known options. Anything else is refused, with a reason the model can act on.
+
+SAFE_ARGUMENTS = re.compile(r"[\w@./:=,+\-\[\] ]*", re.ASCII)  # no quotes, globs, `;|&<>$%^`, backslashes or newlines
+MAX_COMMAND_CHARS = 500
+NODE_INSTALL = ("install", "ci")
+NODE_FLAGS = {"--frozen-lockfile", "--no-frozen-lockfile", "--immutable", "--no-immutable", "--legacy-peer-deps",
+              "--force", "--ignore-scripts", "--no-audit", "--no-fund", "--include=dev", "--prod=false",
+              "--production=false", "--shamefully-hoist", "--if-present", "--silent", "-r", "--recursive",
+              "--workspaces", "--workspace=", "--filter=", "--prefix="}
+# the repo's own scripts a repair may run (never deploy, release, publish, ...)
+NODE_SCRIPT = re.compile(r"(pre|post)?(test|unit|build|compile|generate|codegen|prisma|db|migrate|seed|setup)"
+                         r"([:._-][\w:.-]+)?")
+OUTWARD = re.compile(r"deploy|publish|release|prod|remote|push", re.I)
+PIP_FLAGS = {"-r", "-e", "-q", "-U", "--upgrade", "--no-deps", "--no-cache-dir", "--requirement", "--editable"}
+PIP_PACKAGES = {"pip", "setuptools", "wheel", "pytest", "pytest-asyncio", "pytest-cov", "pytest-django",
+                "pytest-mock", "pytest-xdist", "ruff", "flake8"}  # anything else belongs in the repo's manifest
+BUILD_FLAGS = {"-q", "-B", "-U", "-v", "--quiet", "--batch-mode", "--no-daemon", "--stacktrace", "--info",
+               "--continue", "--offline"}
+GO_FLAGS = {"-v", "-short", "-race", "-cover", "-count=", "-timeout=", "-tags=", "-p="}
+CARGO_FLAGS = {"-q", "--quiet", "--all", "--workspace", "--all-features", "--all-targets", "--no-fail-fast",
+               "--release", "--locked", "--lib"}
+COMPOSE_FLAGS = {"-d", "--detach", "--wait", "--build", "--quiet-pull"}
+VENV_ALIAS = re.compile(r"(\./)?\.venv[\\/]+(Scripts|bin)[\\/]+python(\.exe)?(?= |$)")
+
+
+def normalise_proposal(command: str) -> str:
+    """The repo's virtualenv python, however the model wrote it, in this platform's form."""
+    return " && ".join(VENV_ALIAS.sub(lambda _: VENV_PYTHON, part.strip(), count=1) for part in command.split("&&"))
+
+
+def refuse_command(command: str, repo: Path) -> str:
+    """Why a command proposed by a model must not run in `repo`; "" when it is acceptable."""
+    if len(command) > MAX_COMMAND_CHARS or not command.isprintable():
+        return "too long or not a single line"
+    for part in command.split("&&"):
+        tool, _, rest = part.strip().partition(" ")
+        if not SAFE_ARGUMENTS.fullmatch(rest):
+            return "quotes and shell metacharacters other than && are not allowed"
+        args = rest.split()
+        outside = next((a for a in args if _leaves_repo(a, Path(repo))), None)
+        if outside:
+            return f"'{outside}' is a URL or a path outside the repo"
+        check = _TOOL_CHECKS.get(tool)
+        if check is None:
+            return f"'{tool}' is not an allowed tool"
+        reason = check(tool, args, Path(repo))
+        if reason:
+            return f"`{part.strip()}`: {reason}"
+    return ""
+
+
+def _leaves_repo(arg: str, repo: Path) -> bool:
+    """A URL, an absolute path, a `..`, a link that points outside, or git's own folder; option values
+    (`--x=path`, `-xpath`) too."""
+    if "://" in arg:
+        return True
+    values = [arg.split("=", 1)[-1]]
+    if arg.startswith("-") and not arg.startswith("--"):
+        values.append(arg[2:])
+    return any(v.startswith("/") or re.match(r"[A-Za-z]:", v) or {"..", ".git"} & set(v.split("/"))
+               or not (repo / v).resolve().is_relative_to(repo.resolve()) for v in values)
+
+
+def _words(args: list[str]) -> list[str]:
+    return [a for a in args if not a.startswith("-")]
+
+
+def _bad_flag(args: list[str], allowed: set[str]) -> str:
+    """The first option that is not in `allowed` (`--x=` there means any value), as a refusal; else ""."""
+    for arg in args:
+        if arg.startswith("-") and arg not in allowed and f"{arg.split('=', 1)[0]}=" not in allowed:
+            return f"option {arg} is not allowed"
+        if "=" in arg and arg not in allowed and f"{arg.split('=', 1)[0]}=" not in allowed:
+            return f"'{arg}' is not allowed"
+    return ""
+
+
+def _check_node(tool: str, args: list[str], repo: Path) -> str:
+    words = _words(args)
+    verb = words[0] if words else ""
+    if verb in NODE_INSTALL:
+        extra = words[1:]
+        return f"only the packages in the manifest may be installed, not {extra[0]}" if extra else \
+            _bad_flag(args, NODE_FLAGS)
+    if verb == "run":
+        script = words[1] if len(words) > 1 else ""
+        if not NODE_SCRIPT.fullmatch(script) or OUTWARD.search(script):
+            return f"script '{script}' is not a test, build or database script"
+    elif verb != "test":
+        return f"'{tool} {verb}' is not allowed"
+    own = args[:args.index("--")] if "--" in args else args  # what follows `--` goes to the repo's own script
+    return _bad_flag(own, NODE_FLAGS)
+
+
+def _check_pip(args: list[str]) -> str:
+    """The arguments of `pip install`: the repo itself, its requirements files and the usual test tools."""
+    previous = ""
+    for arg in args:
+        if not arg.startswith("-"):
+            local = previous in ("-r", "--requirement", "-e", "--editable") or re.fullmatch(r"\.(\[[\w,.-]+\])?", arg)
+            if not local and arg not in PIP_PACKAGES:
+                return f"package {arg} is not in the repo's manifest or a known test tool"
+        previous = arg
+    return _bad_flag(args, PIP_FLAGS)
+
+
+def _check_python(tool: str, args: list[str], repo: Path) -> str:
+    if args[:2] in (["-m", "pytest"], ["-m", "unittest"]):
+        return ""
+    if args[:3] == ["-m", "pip", "install"]:
+        if tool != VENV_PYTHON and find_uv():
+            return "this would install into the global Python: use `uv pip install -p .venv`"
+        return _check_pip(args[3:])
+    if args and args[0].endswith(".py") and (repo / args[0]).is_file():  # e.g. `python manage.py test`
+        return ""
+    return "only -m pytest, -m unittest, -m pip install or a script of the repo"
+
+
+def _check_uv(tool: str, args: list[str], repo: Path) -> str:
+    if args[:2] == ["venv", ".venv"]:
+        rest = args[2:]
+        if rest[:1] == ["--python"]:
+            rest = rest[2:] if re.fullmatch(r"3\.\d+", " ".join(rest[1:2])) else ["--python"]
+        return "" if rest in ([], ["--allow-existing"]) else "only `uv venv .venv --python 3.x --allow-existing`"
+    if args[:4] == ["pip", "install", "-p", ".venv"]:
+        return _check_pip(args[4:])
+    if args[:1] == ["sync"]:
+        return "unexpected argument" if _words(args[1:]) else \
+            _bad_flag(args[1:], {"--all-extras", "--all-groups", "--dev", "--frozen", "--extra=", "--group="})
+    return "only `uv venv .venv`, `uv pip install -p .venv` or `uv sync`"
+
+
+def _check_build(tool: str, args: list[str], repo: Path) -> str:
+    words = _words(args)
+    if not words or not all(re.fullmatch(r"(:?[\w-]+:)*(clean|test|check|build|compile|verify)", w) for w in words):
+        return "only the clean, compile, test, check, build and verify goals"
+    return _bad_flag(args, BUILD_FLAGS)
+
+
+def _check_go(tool: str, args: list[str], repo: Path) -> str:
+    if args in (["mod", "download"], ["mod", "tidy"]):
+        return ""
+    if args[:1] not in (["test"], ["build"], ["vet"]):
+        return "only go mod download, go test, go build and go vet"
+    return _bad_flag(args, GO_FLAGS)
+
+
+def _check_cargo(tool: str, args: list[str], repo: Path) -> str:
+    if _words(args)[:1] not in (["test"], ["build"], ["fetch"]):
+        return "only cargo test, build and fetch"
+    return _bad_flag(args, CARGO_FLAGS)
+
+
+def _check_docker(tool: str, args: list[str], repo: Path) -> str:
+    if args[:2] != ["compose", "up"] or not {"-d", "--detach"} & set(args):
+        return "only `docker compose up -d`"
+    return _bad_flag(args, COMPOSE_FLAGS)
+
+
+_TOOL_CHECKS = {
+    **dict.fromkeys(("npm", "pnpm", "yarn"), _check_node),
+    **dict.fromkeys(("python", VENV_PYTHON), _check_python),
+    "uv": _check_uv,
+    **dict.fromkeys(("mvn", "gradle", "gradlew.bat", "./gradlew"), _check_build),
+    "go": _check_go,
+    "cargo": _check_cargo,
+    "docker": _check_docker,
+}
 
 
 # ---------------------------------------------------------------- parsing

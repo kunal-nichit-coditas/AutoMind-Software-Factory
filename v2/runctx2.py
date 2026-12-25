@@ -1,4 +1,6 @@
 """The v2 run context: a `factory-logs/` folder inside the target repo, the log and the model calls."""
+import hashlib
+import json
 import time
 from pathlib import Path
 
@@ -8,6 +10,9 @@ from files import safe_path
 from llm import MAX_RETRIES, RETRY_WAIT_SECONDS, Ask, Overloaded, RateLimited
 from v2.repo import git
 from v2.settings import Settings
+
+
+STATE_FILE = "run-state.json"  # in factory-logs/: what `v2/resume.py` needs to continue an interrupted run
 
 
 def _stamp() -> str:
@@ -26,6 +31,23 @@ def unique_run_id(repo: Path) -> str:
     return run_id
 
 
+def json_object(reply: str) -> dict:
+    """The JSON object in a model's reply, prose and code fences around it ignored; {} when there is none."""
+    start, end = reply.find("{"), reply.rfind("}")
+    if start == -1 or end <= start:
+        return {}
+    try:
+        data = json.loads(reply[start:end + 1])
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def problem_fingerprint(problem: str) -> str:
+    """The same for the same problem text, whatever its line ends and spacing."""
+    return hashlib.sha256(" ".join(problem.split()).encode("utf-8")).hexdigest()
+
+
 class RunV2:
     """Everything a v2 stage needs: where to write, how to log, which model to ask, when to stop."""
 
@@ -39,6 +61,8 @@ class RunV2:
         self.human = human
         self.run_id = run_id
         self.integration_branch = f"automind/run-{run_id}"
+        self.base_sha = ""  # the commit the work started from (a resumed run keeps the original one)
+        self.resumed_from: list[str] = []  # ids of the interrupted runs this one continues, oldest first
         self.started = time.time()
         self.sleep = time.sleep  # tests replace these two
         self.clock = time.time
@@ -46,7 +70,7 @@ class RunV2:
 
     @classmethod
     def create(cls, repo: Path, settings: Settings, asks: dict[str, Ask], human: HumanAsk | None = None,
-               echo: bool = True, run_id: str | None = None) -> "RunV2":
+               echo: bool = True, run_id: str | None = None, resumed_from: list[str] | None = None) -> "RunV2":
         repo = Path(repo)
         run_id = run_id or unique_run_id(repo)
         factory_dir = repo / "factory-logs"
@@ -54,7 +78,9 @@ class RunV2:
             (factory_dir / sub).mkdir(parents=True, exist_ok=True)
         log = EventLog(factory_dir / "events.jsonl", echo=echo)
         run = cls(repo, settings, asks, log, human, run_id)
-        log.emit("run_started", repo=str(repo), mode="v2", run_id=run_id)
+        run.resumed_from = list(resumed_from or [])
+        extra = {"resumed_from": run.resumed_from} if run.resumed_from else {}
+        log.emit("run_started", repo=str(repo), mode="v2", run_id=run_id, **extra)
         return run
 
     def call(self, role: str, station: str, system: str, prompt: str) -> str:
@@ -87,6 +113,20 @@ class RunV2:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8", newline="\n")
         return rel
+
+    def save_state(self, problem: str) -> None:
+        """The plan exists: from now on this run can be resumed when it is interrupted."""
+        state = {"status": "RUNNING", "run_id": self.run_id, "resumed_from": self.resumed_from,
+                 "problem_sha256": problem_fingerprint(problem), "default": self.integration_branch,
+                 "base_sha": self.base_sha}
+        self.save(STATE_FILE, json.dumps(state, indent=2) + "\n")
+
+    def mark_ended(self, status: str) -> None:
+        """Record how the run ended (nothing to do before the plan exists)."""
+        path = self.factory_dir / STATE_FILE
+        if path.is_file():
+            state = json.loads(path.read_text(encoding="utf-8"))
+            self.save(STATE_FILE, json.dumps({**state, "status": status}, indent=2) + "\n")
 
     def ask_human(self, question: str) -> str | None:
         """Ask the person; None when nobody is there (logged) or nobody answered in time."""
