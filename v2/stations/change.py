@@ -20,7 +20,8 @@ Reply with a JSON object ONLY (no prose, no code fence):
 
 Rules: tasks with status done or failed cannot be updated or cancelled; add a new task for follow-up work instead.
 "update" entries carry the task id plus only the fields that change (title, goal, files_to_edit, files_to_read,
-acs, test_expectation, no_test, depends_on). Keep changes minimal."""
+acs, test_expectation, no_test, depends_on). Keep changes minimal.
+An added task holds its code AND its tests, and at most about 5 files_to_edit."""
 
 UPDATABLE = ("title", "goal", "test_expectation")
 

@@ -136,3 +136,100 @@ def test_codebase_info_conventions_excerpt():
     info = CodebaseInfo(notes="## Overview\nx\n## Conventions\nsnake_case\n## Risks\nnone\n")
     assert info.conventions() == "## Conventions\nsnake_case"
     assert CodebaseInfo(notes="plain notes " * 400).conventions() == ("plain notes " * 400)[:3000].strip()
+
+
+# ------------------------------------------------------------------ baseline output and repair
+
+BROKEN = "python -c \"print('ModuleNotFoundError: No module named flask'); raise SystemExit(1)\""
+
+
+def scout_with(repo, *repairs, test=BROKEN):
+    llm = FakeLLM({"scout": [NOTES], "repair": list(repairs)})
+    settings = Settings()
+    settings.commands["test"] = test
+    run = RunV2.create(repo, settings, {"scout": llm}, echo=False, run_id="T")
+    return scout(run), llm
+
+
+def decisions(repo):
+    return "\n".join(e["text"] for e in events(repo) if e["type"] == "decision")
+
+
+def test_baseline_output_is_saved(tmp_path):
+    repo = make_python_repo(tmp_path)
+    run, _ = make_run(repo)
+    scout(run)
+    assert "2 passed" in (repo / "factory-logs/baseline/test.txt").read_text(encoding="utf-8")
+    assert (repo / "factory-logs/baseline/install.txt").exists()
+
+
+def test_broken_test_command_is_repaired(tmp_path):
+    repo = make_python_repo(tmp_path)
+    info, llm = scout_with(repo, '{"install": "", "test": "python -m pytest -q", "reason": "wrong command"}')
+    assert info.tests_available and info.baseline_passed == 2 and info.tests_problem == ""
+    assert info.commands["test"] == "python -m pytest -q"
+    prompt = llm.calls[0][1]
+    assert "No module named flask" in prompt and "requirements.txt" in prompt and "# Calc" in prompt
+    assert "baseline repair 1/2: trying test command: python -m pytest -q" in decisions(repo)
+    saved = json.loads((repo / "factory-logs/codebase.json").read_text(encoding="utf-8"))
+    assert saved["commands"]["test"] == "python -m pytest -q"
+
+
+def test_repair_sees_the_ci_workflow(tmp_path):
+    from tests.v2.fixtures import _commit_repo
+    repo = _commit_repo(tmp_path / "ci", {"requirements.txt": "", "tests/test_a.py": "def test_a():\n    pass\n",
+                                          ".github/workflows/ci.yml": "run: make-the-tests-work\n"})
+    _, llm = scout_with(repo, "{}")
+    assert "make-the-tests-work" in llm.calls[0][1]
+
+
+def test_repair_gives_up_after_two_rounds_and_names_the_failure(tmp_path):
+    repo = make_python_repo(tmp_path)
+    info, llm = scout_with(repo, '{"test": "python -m pytest -q missing_one.py"}', '{"test": "python -m pytest -q missing_two.py"}',
+                           '{"test": "python -m pytest -q"}')
+    assert [station for station, _ in llm.calls] == ["repair", "repair", "scout"]
+    assert not info.tests_available and "exit code 1" in info.tests_problem
+    assert info.commands["test"] == BROKEN  # a command that did not help is not kept
+    assert "missing_one.py" in llm.calls[1][1]  # the second round sees what happened to the first
+    assert "tests not runnable" in llm.calls[2][1] and "missing_two.py" in llm.calls[2][1]
+    assert "cannot end as DONE" in decisions(repo)
+
+
+def test_refused_repair_command_is_never_run(tmp_path):
+    repo = make_python_repo(tmp_path)
+    info, llm = scout_with(repo, '{"test": "python -c open(1)"}', '{"test": "python -m pytest -q"}')
+    assert info.tests_available and "was refused" in decisions(repo) and "was refused" in llm.calls[1][1]
+    assert "trying test command: python -c" not in decisions(repo)
+
+
+def test_repair_needs_real_test_counts(tmp_path):
+    repo = make_python_repo(tmp_path)
+    (repo / "noop.py").write_text("", encoding="utf-8")  # exits 0, tests nothing
+    info, _ = scout_with(repo, '{"test": "python noop.py"}', "{}")
+    assert not info.tests_available and "no pass/fail counts" in decisions(repo)
+
+
+def test_no_repair_without_a_test_command_or_for_an_empty_suite(tmp_path):
+    from v2.stations.scout import NO_TEST_COMMAND
+    run, llm = make_run(make_no_tests_repo(tmp_path))
+    assert scout(run).tests_problem == NO_TEST_COMMAND and len(llm.calls) == 1
+    info, llm = scout_with(make_python_repo(tmp_path / "b"),
+                           test="python -c \"print('no tests ran in 0.01s'); raise SystemExit(5)\"")
+    assert not info.tests_available and [s for s, _ in llm.calls] == ["scout"]
+
+
+def test_suite_that_cannot_load_any_test_is_not_a_baseline(tmp_path):
+    repo = make_python_repo(tmp_path)
+    (repo / "test_calc.py").write_text("import not_installed_anywhere\n", encoding="utf-8")
+    info, _ = scout_with(repo, "{}", test="python -m pytest -q")
+    assert not info.tests_available and "no test could be loaded" in info.tests_problem
+
+
+def test_repair_keeps_the_commands_of_both_rounds_but_no_failing_install(tmp_path):
+    repo = make_python_repo(tmp_path)
+    info, _ = scout_with(repo, '{"install": "python -m pip install -r requirements.txt pip", "test": "python -m pytest -q no.py"}',
+                         '{"test": "python -m pytest -q"}')
+    assert info.commands["install"].endswith("requirements.txt pip") and info.tests_available
+    info, _ = scout_with(make_python_repo(tmp_path / "b"),
+                         '{"install": "python -m pip install -r missing.txt", "test": "python -m pytest -q"}')
+    assert "missing.txt" not in info.commands["install"] and info.tests_available

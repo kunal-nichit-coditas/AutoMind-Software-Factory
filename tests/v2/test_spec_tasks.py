@@ -152,14 +152,116 @@ def test_check_only_tasks_are_dropped(tmp_path):
     assert "dropped 1 check-only task" in "\n".join(e.get("text", "") for e in run.log.since(0) if e["type"] == "decision")
 
 
-def test_code_only_task_does_not_need_a_test_when_a_test_task_exists(tmp_path):
+def test_test_only_task_is_merged_into_the_code_task_it_covers(tmp_path):
     code = task_json(files_to_edit=["calc.py"])
     tests = task_json(id="T02", title="Test mul", files_to_edit=["test_mul.py"])
-    export = task_json(id="T03", title="Export mul", files_to_edit=["calc.py"])
+    export = task_json(id="T03", title="Export mul", files_to_edit=["calc.py"], depends_on=["T02"])
     run, llm, repo = make_run(tmp_path, {"plan": [json.dumps([code, tests, export])]})
-    assert [t.no_test for t in make_tasks(run, SPEC, info())] == [True, False, True]  # before or after the test task
+    first, second = make_tasks(run, SPEC, info())
+    assert first.id == "T01" and first.title == "Add mul" and not first.no_test
+    assert first.files_to_edit == ["calc.py", "test_mul.py"] and first.files_to_read == ["README.md"]
+    assert (second.id, second.title, second.depends_on, second.no_test) == ("T02", "Export mul", ["T01"], False)
 
 
 def test_code_task_still_needs_a_test_without_any_test_task(tmp_path):
     run, llm, repo = make_run(tmp_path, {"plan": [json.dumps([task_json(files_to_edit=["calc.py"])])]})
     assert [t.no_test for t in make_tasks(run, SPEC, info())] == [False]
+
+
+def texts(run):
+    return "\n".join(e.get("text", "") for e in run.log.since(0) if e["type"] == "decision")
+
+
+def plan_of(tmp_path, *items, spec=SPEC):
+    run, llm, _ = make_run(tmp_path, {"plan": [json.dumps(list(items))]})
+    return run, make_tasks(run, spec, info())
+
+
+def test_merged_task_joins_goals_and_criteria(tmp_path):
+    code = task_json(acs=["AC1"], goal="write mul", test_expectation="")
+    tests = task_json(id="T02", title="Tests", goal="check mul(0,5)", files_to_edit=["test_calc.py"], acs=["AC2"],
+                      files_to_read=["calc.py"], test_expectation="zero case", depends_on=["T01"])
+    _, (task,) = plan_of(tmp_path, code, tests)
+    assert "write mul" in task.goal and "check mul(0,5)" in task.goal
+    assert task.acs == ["AC1", "AC2"] and task.test_expectation == "zero case" and task.depends_on == []
+    assert task.files_to_read == ["README.md"]  # calc.py is edited, not only read
+
+
+def test_tests_for_two_code_tasks_join_the_last_one(tmp_path):
+    a = task_json(files_to_edit=["model.py"])
+    b = task_json(id="T02", files_to_edit=["api.py"], depends_on=["T01"])
+    tests = task_json(id="T03", files_to_edit=["tests/test_all.py"], depends_on=["T01", "T02"], acs=["AC2"])
+    run, tasks = plan_of(tmp_path, a, b, tests)
+    assert [t.files_to_edit for t in tasks] == [["model.py"], ["api.py", "tests/test_all.py"]]
+    assert [t.no_test for t in tasks] == [True, False]
+    assert "T01: its tests are planned in T02" in texts(run)
+
+
+def test_no_merge_when_the_task_would_get_too_big(tmp_path):
+    code = task_json(files_to_edit=[f"m{i}.py" for i in range(5)])
+    tests = task_json(id="T02", files_to_edit=["tests/test_a.py", "tests/test_b.py"], depends_on=["T01"], acs=["AC2"])
+    run, tasks = plan_of(tmp_path, code, tests)
+    assert len(tasks) == 2 and [t.no_test for t in tasks] == [True, False]  # the old marking
+
+
+def test_no_merge_when_it_would_break_the_order(tmp_path):
+    code = task_json(files_to_edit=["calc.py"])
+    helper = task_json(id="T02", files_to_edit=["helper.py", "test_helper.py"], acs=["AC2"])
+    tests = task_json(id="T03", files_to_edit=["test_calc.py"], depends_on=["T02"])
+    _, tasks = plan_of(tmp_path, code, helper, tests)
+    assert len(tasks) == 3 and tasks[0].no_test and not tasks[2].no_test
+
+
+def test_tests_planned_before_the_code_join_it(tmp_path):
+    tests = task_json(files_to_edit=["test_calc.py"], acs=["AC2"])
+    code = task_json(id="T02", files_to_edit=["calc.py"], depends_on=["T01"])
+    _, (task,) = plan_of(tmp_path, tests, code)
+    assert task.id == "T01" and task.files_to_edit == ["calc.py", "test_calc.py"] and task.depends_on == []
+
+
+def test_a_task_whose_tests_are_elsewhere_for_other_code_still_needs_a_test(tmp_path):
+    one = task_json(files_to_edit=["calc.py", "test_calc.py"])
+    other = task_json(id="T02", files_to_edit=["api.py"], acs=["AC2"])
+    _, tasks = plan_of(tmp_path, one, other)
+    assert [t.no_test for t in tasks] == [False, False]  # used to be True for api.py: merged untested
+
+
+def test_documentation_only_task_needs_no_test(tmp_path):
+    _, tasks = plan_of(tmp_path, task_json(acs=["AC1", "AC2"]), task_json(id="T02", files_to_edit=["README.md"]))
+    assert [t.no_test for t in tasks] == [False, True]
+
+
+def test_plan_is_capped_after_merging(tmp_path):
+    pairs = []
+    for i in range(6):
+        pairs += [task_json(id=f"C{i}", files_to_edit=[f"m{i}.py"], acs=["AC1", "AC2"]),
+                  task_json(id=f"X{i}", files_to_edit=[f"test_m{i}.py"], depends_on=[f"C{i}"])]
+    _, tasks = plan_of(tmp_path, *pairs)
+    assert len(tasks) == 6 and all(len(t.files_to_edit) == 2 and not t.no_test for t in tasks)
+
+
+def test_uncovered_criterion_is_repaired_once(tmp_path):
+    better = [task_json(), task_json(id="T02", title="Zero", acs=["AC2: mul(0,5) == 0"])]
+    run, llm, _ = make_run(tmp_path, {"plan": [json.dumps([task_json()]), json.dumps(better)]})
+    assert [t.title for t in make_tasks(run, SPEC, info())] == ["Add mul", "Zero"]
+    assert len(llm.calls) == 2 and "AC2" in llm.calls[1][1].split("No task lists")[1]
+    assert "no task covers AC2" in texts(run) and "still no task" not in texts(run)
+
+
+def test_criterion_still_uncovered_after_the_repair_is_logged(tmp_path):
+    run, llm, _ = make_run(tmp_path, {"plan": [json.dumps([task_json()])] * 2})
+    assert len(make_tasks(run, SPEC, info())) == 1 and len(llm.calls) == 2
+    assert "still no task for AC2" in texts(run)
+
+
+def test_planner_is_asked_for_small_tasks():
+    from v2.stations.plan2 import SYSTEM
+    assert "at most about 5 files_to_edit" in SYSTEM
+
+
+def test_two_test_tasks_join_the_same_code_task(tmp_path):
+    code = task_json(files_to_edit=["calc.py"])
+    unit = task_json(id="T02", files_to_edit=["test_calc.py"], acs=["AC2"], depends_on=["T01"])
+    more = task_json(id="T03", files_to_edit=["tests/test_more.py"], depends_on=["T01"])
+    _, (task,) = plan_of(tmp_path, code, unit, more)
+    assert task.files_to_edit == ["calc.py", "test_calc.py", "tests/test_more.py"]

@@ -1,6 +1,8 @@
 """The task list shared by the planner and the engine: `factory-logs/tasks.json` plus a readable `tasks.md`."""
 import json
+import re
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 from v2.runctx2 import RunV2
 
@@ -19,15 +21,20 @@ class Task:
     status: str = "pending"
     notes: str = ""
 
+    def criteria(self) -> set[str]:
+        """The ids in `acs`, which may hold `AC1` or `AC1: the whole text`."""
+        return set(re.findall(r"\bAC\d+\b", " ".join(self.acs)))
 
-def _cell(text: str) -> str:
-    return text.replace("|", "\\|").replace("\n", " ")
+
+def cell(text: str) -> str:
+    """Text for one Markdown table cell."""
+    return str(text).replace("|", "\\|").replace("\n", " ")
 
 
 def render_markdown(tasks: list[Task]) -> str:
     lines = ["# Tasks", "", "| ID | Title | Files | ACs | Status |", "| --- | --- | --- | --- | --- |"]
     for task in tasks:
-        lines.append(f"| {task.id} | {_cell(task.title)} | {_cell(', '.join(task.files_to_edit))} | "
+        lines.append(f"| {task.id} | {cell(task.title)} | {cell(', '.join(task.files_to_edit))} | "
                      f"{', '.join(task.acs)} | {task.status} |")
     return "\n".join(lines) + "\n"
 
@@ -38,5 +45,9 @@ def save_tasks(run: RunV2, tasks: list[Task]) -> None:
 
 
 def load_tasks(run: RunV2) -> list[Task]:
-    data = json.loads((run.factory_dir / "tasks.json").read_text(encoding="utf-8"))
+    return read_tasks(run.factory_dir)
+
+
+def read_tasks(factory_dir: Path) -> list[Task]:
+    data = json.loads((factory_dir / "tasks.json").read_text(encoding="utf-8"))
     return [Task(**item) for item in data]
