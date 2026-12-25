@@ -6,16 +6,23 @@ and the tail of stderr (no secrets are ever on these command lines).
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
 GIT_TIMEOUT = 120
 GH_TIMEOUT = 120
 CLONE_TIMEOUT = 600
+CHECKS_GRACE_S = 60  # how long CI may take to register its first check when the branch has workflows
+NO_WORKFLOWS_GRACE_S = 5  # ... and when it has none (an external CI app may still report)
+CHECKS_SETTLE_S = 60  # after a first failure, wait this long for the rest: logs exist only once the run is over
+CHECKS_MAX_ERRORS = 5  # unreadable answers in a row before giving up on the checks
+FAILURE_LOG_CHARS = 2000
 STAGE_CHUNK = 100  # paths per `git add` call (Windows limits the command-line length)
 TRAILER = "Co-Authored-By: AutoMind Factory <automind@localhost>"
 # Every factory commit carries the factory's own git name (never the person running it).
@@ -25,6 +32,15 @@ FALLBACK_IDENTITY = FACTORY_IDENTITY  # old name, kept for callers
 
 class GitError(RuntimeError):
     """A git or gh command failed (or timed out)."""
+
+
+class ChecksFailed(GitError):
+    """CI failed on the pull request: nothing was merged and the PR was closed."""
+
+    def __init__(self, checks: list[str], log: str = "", pr_url: str | None = None):
+        self.checks, self.log, self.pr_url = checks, log, pr_url
+        message = f"CI checks failed: {', '.join(checks) or 'unknown'} ({pr_url})"
+        super().__init__(f"{message}\n{log}" if log else message)
 
 
 def _run(cmd: list[str], cwd: Path | None, timeout: int) -> subprocess.CompletedProcess:
@@ -206,12 +222,18 @@ def diff(repo: Path, base: str, max_chars: int = 60000, skip: str | None = None)
 
 
 def factory_base(repo: Path, fallback: str) -> str:
-    """The commit the factory's work started from: the parent of the oldest commit made under the factory's
-    git name on this branch (so a rerun still sees earlier runs' work), else `fallback`."""
+    """The commit the factory's work started from: the parent of the factory's oldest commit on this branch
+    (so a rerun still sees earlier runs' work), else `fallback`.
+
+    A factory commit has the factory as author, or as co-author when GitHub squash-merged its PR (GitHub
+    makes the account that merged the author).
+    """
     name = FACTORY_IDENTITY[1].split("=", 1)[1]
-    first = git(["log", "--reverse", "--format=%H", f"--author={name}", "HEAD"], repo, check=False).splitlines()
+    people = "%an %(trailers:key=Co-Authored-By,valueonly,separator=%x2C)"
+    log = git(["log", "--reverse", "--topo-order", f"--format=%H {people}", "HEAD"], repo, check=False)
+    first = next((line.split()[0] for line in log.splitlines() if name in line), None)
     if first:
-        parent = git(["rev-parse", "-q", "--verify", f"{first[0]}^"], repo, check=False)
+        parent = git(["rev-parse", "-q", "--verify", f"{first}^"], repo, check=False)
         if parent:
             return parent
     return fallback
@@ -231,6 +253,59 @@ def merge_local(repo: Path, branch: str, into: str, message: str) -> str:
         git(["merge", "--abort"], repo, check=False)
         raise
     return git(["rev-parse", "HEAD"], repo)
+
+
+def squash_local(repo: Path, branch: str, into: str, message: str) -> str:
+    """Bring `branch` into `into` as one commit (none if it changes nothing); returns the new HEAD sha."""
+    git(["checkout", into], repo)
+    try:
+        git(["merge", "--squash", "--ff", branch], repo)  # --ff: a `merge.ff` setting may forbid --squash
+        if git(["diff", "--cached", "--name-only"], repo):
+            git([*FACTORY_IDENTITY, "commit", "-m", f"{message}\n\n{TRAILER}"], repo)
+    except GitError:
+        git(["reset", "--merge"], repo, check=False)  # a squash leaves no MERGE_HEAD, so `merge --abort` fails
+        raise
+    return git(["rev-parse", "HEAD"], repo)
+
+
+def _merge(repo: Path, branch: str, into: str, message: str, squash: bool) -> str:
+    return (squash_local if squash else merge_local)(repo, branch, into, message)
+
+
+def _push_target(repo: Path, into: str) -> str:
+    """Push the checked-out `into`; returns the error, or "". Never forces.
+
+    When origin has newer commits, replays the local ones on top of them and tries once more.
+    """
+    push = ["git", "-c", "advice.pushUpdateRejected=false", "push", "origin", into]  # no hints: keep the reason
+    try:
+        _checked(push, Path(repo), GH_TIMEOUT, True)
+        return ""
+    except GitError as exc:
+        error = f"push failed: {str(exc)[-300:]}"
+        if not re.search(r"\[rejected\].*\((fetch first|non-fast-forward)\)", str(exc)):
+            return error
+    try:
+        git(["fetch", "origin", into], repo)
+        git([*FACTORY_IDENTITY, "rebase", "--rebase-merges", "FETCH_HEAD"], repo)
+    except GitError as exc:
+        git(["rebase", "--abort"], repo, check=False)
+        return f"{error}; sync with origin failed: {str(exc)[-300:]}"
+    try:
+        _checked(push, Path(repo), GH_TIMEOUT, True)
+        return ""
+    except GitError as exc:
+        return f"push failed after a sync with origin: {str(exc)[-300:]}"
+
+
+def _delete_remote_branch(repo: Path, branch: str, into: str) -> None:
+    """Delete a merged branch on origin (best effort); never the target or the default branch."""
+    if not _origin_url(repo) or branch in (into, default_branch(repo)):
+        return
+    try:
+        git(["push", "origin", "--delete", branch], repo, check=False)
+    except GitError:  # a timeout; GitHub may also have deleted it already
+        pass
 
 
 def revert_paths(repo: Path, base: str, paths: list[str]) -> None:
@@ -302,6 +377,10 @@ class GitHub:
 
     last_error = ""
 
+    def __init__(self, sleep=time.sleep, clock=time.monotonic):
+        self._sleep, self._clock = sleep, clock
+        self.failed_checks: list[dict] = []  # set by wait_for_checks: gh's name, state, bucket, link
+
     def available(self, repo: Path) -> bool:
         """True when origin is on github.com and `gh` is authenticated."""
         try:
@@ -321,15 +400,88 @@ class GitHub:
                                   "--title", title, "--body-file", body_path])
         return out.splitlines()[-1].strip()
 
-    def merge_pr(self, repo: Path, url: str) -> bool:
+    def merge_pr(self, repo: Path, url: str, squash: bool = False, subject: str = "") -> bool:
         """Merge the PR; False if GitHub blocks it (checks, reviews, conflicts)."""
+        how = ["--squash", "--subject", subject, "--body", TRAILER] if squash else ["--merge"]
         try:
-            self._gh(repo, ["pr", "merge", url, "--merge"], with_repo=False)
+            self._gh(repo, ["pr", "merge", url, *how], with_repo=False)
             self.last_error = ""
             return True
         except GitError as exc:
             self.last_error = str(exc)  # why it was blocked, for the caller's decision log
             return False
+
+    def wait_for_checks(self, repo: Path, url: str, timeout_s: float, poll_s: float = 10,
+                        branch: str = "HEAD") -> str:
+        """Wait for the PR's CI: "passed", "failed", "none" (no checks) or "timeout" (still running, or unreadable).
+
+        Checks register a few seconds after the PR opens, so "none" is only believed after a grace period:
+        longer when `branch` has GitHub workflows. A pass must be seen twice, as a job that needs another
+        one registers late. With timeout_s=0 it looks once.
+        """
+        self.failed_checks = []
+        workflows = git(["ls-tree", "--name-only", branch, ".github/workflows/"], repo, check=False)
+        grace = min(timeout_s, CHECKS_GRACE_S if workflows else NO_WORKFLOWS_GRACE_S)
+        start, errors, passed_before, failed_at = self._clock(), 0, None, None
+        while True:
+            checks = self._checks(repo, url)
+            elapsed = self._clock() - start
+            left, pause = timeout_s - elapsed, poll_s
+            errors = errors + 1 if checks is None else 0
+            if errors >= CHECKS_MAX_ERRORS:
+                return "timeout"
+            pending = [c for c in checks or [] if c.get("bucket") == "pending"]
+            failed = [c for c in checks or [] if c.get("bucket") in ("fail", "cancel")]
+            names = sorted(str(c.get("name")) for c in checks or [])
+            if failed:
+                self.failed_checks = failed
+                failed_at = elapsed if failed_at is None else failed_at
+            if failed_at is not None and (left <= 0 or elapsed - failed_at >= CHECKS_SETTLE_S
+                                          or (failed and not pending)):
+                return "failed"
+            if checks == []:
+                if elapsed >= grace:
+                    return "none"
+                pause = min(poll_s, grace - elapsed)
+            passed = names if checks and not pending and not failed else None
+            if passed and (passed == passed_before or left <= 0):
+                return "passed"
+            if left <= 0:
+                return "timeout"
+            passed_before = passed
+            self._sleep(min(pause, left))
+
+    def _checks(self, repo: Path, url: str) -> list[dict] | None:
+        """The PR's checks now; None when gh gave no usable answer.
+
+        With --json gh exits 0 whatever the results (older versions: 8 while pending), and 1 with only a
+        message when there are no checks: the output decides, not the exit code.
+        """
+        try:
+            proc = _run(["gh", "pr", "checks", url, "--json", "name,state,bucket,link"], Path(repo), GH_TIMEOUT)
+            if (proc.stdout or "").strip():
+                return json.loads(proc.stdout) or []
+        except (GitError, ValueError):
+            return None
+        return [] if "no checks reported" in (proc.stderr or "") else None
+
+    def failure_log(self, repo: Path) -> str:
+        """The tail of the first failed GitHub Actions job's log, or "" (best effort)."""
+        jobs = [re.search(r"/actions/runs/\d+/job/(\d+)", str(c.get("link"))) for c in self.failed_checks]
+        job = next((m.group(1) for m in jobs if m), None)
+        if job is None:
+            return ""
+        for attempt in range(2):
+            try:
+                log = self._gh(repo, ["run", "view", "--job", job, "--log-failed"])
+                return re.sub(r"\x1b\[[0-9;]*m", "", log)[-FAILURE_LOG_CHARS:]
+            except GitError:
+                if attempt == 0:
+                    self._sleep(5)  # the run can end a moment after its last job
+        return ""
+
+    def close_pr(self, repo: Path, url: str) -> None:
+        self._gh(repo, ["pr", "close", url], with_repo=False)
 
     def comment(self, repo: Path, url: str, body: str) -> None:
         with body_file(body) as body_path:
@@ -355,41 +507,71 @@ def body_file(text: str):
         Path(handle.name).unlink(missing_ok=True)
 
 
-def integrate(repo: Path, branch: str, into: str, title: str, body: str,
-              github: GitHub | None) -> dict:
+def _reject(repo: Path, into: str, github: GitHub, pr_url: str) -> ChecksFailed:
+    """CI failed: say so on the PR, close it, go back to `into`; returns the error to raise."""
+    error = ChecksFailed([str(c.get("name")) for c in github.failed_checks], github.failure_log(repo), pr_url)
+    log = error.log.replace("```", "'''")
+    comment = f"Not merged: CI checks failed: {', '.join(error.checks)}."
+    if log:
+        comment += f"\n\n```text\n{log}\n```"
+    for step in (lambda: github.comment(repo, pr_url, comment), lambda: github.close_pr(repo, pr_url)):
+        try:
+            step()
+        except GitError:  # best effort: the failure itself is reported by the raised error
+            pass
+    git(["checkout", into], repo)
+    return error
+
+
+def integrate(repo: Path, branch: str, into: str, title: str, body: str, github: GitHub | None, *,
+              squash: bool = True, wait_for_checks: bool = True, checks_timeout_s: int = 900) -> dict:
     """Bring `branch` into `into`: via a PR when GitHub is usable, else a local merge.
 
-    Returns {mode, pr_url, merged, sha, pr_open[, error]}. If the PR cannot be merged it
-    stays open and we merge locally (pr_open=True); if any gh/push step fails we merge
-    locally with mode 'local-fallback' so the run continues.
+    With `squash` the branch becomes one commit titled `title`, else it is merged with a merge commit.
+    Returns {mode, pr_url, merged, sha, pr_open[, error]}. Failed CI checks raise ChecksFailed and nothing
+    is merged. If the PR cannot be merged for another reason it stays open and we merge locally
+    (pr_open=True); if any gh/push step before that fails we merge locally with mode 'local-fallback' so
+    the run continues.
     """
     if github is None or not github.available(repo):
-        sha = merge_local(repo, branch, into, title)
+        sha = _merge(repo, branch, into, title, squash)
         result = {"mode": "local", "pr_url": None, "merged": True, "sha": sha, "pr_open": False}
         if _origin_url(repo):  # publish right away: the last commit on the remote main is what counts
-            try:
-                _checked(["git", "push", "origin", into], Path(repo), GH_TIMEOUT, True)
-            except GitError as exc:
-                result["error"] = f"push failed: {str(exc)[-200:]}"
+            error = _push_target(repo, into)
+            result["sha"] = git(["rev-parse", "HEAD"], repo)  # a sync with origin moves it
+            if error:
+                result["error"] = error
         return result
 
     try:
         github.push(repo, into)  # the PR base must exist on origin
         github.push(repo, branch)
         pr_url = github.open_pr(repo, branch, into, title, body)
-        merged = github.merge_pr(repo, pr_url)
     except GitError as exc:
-        sha = merge_local(repo, branch, into, title)
+        sha = _merge(repo, branch, into, title, squash)
         return {"mode": "local-fallback", "pr_url": None, "merged": True, "sha": sha,
                 "pr_open": False, "error": str(exc)[-300:]}
 
-    if merged:
+    note = ""
+    if wait_for_checks:
+        checks = github.wait_for_checks(repo, pr_url, checks_timeout_s, branch=branch)
+        if checks == "failed":
+            raise _reject(repo, into, github, pr_url)
+        if checks == "timeout":  # the local gates passed: go on, but say so
+            note = f"not verified by CI: checks unfinished or unreadable (limit {checks_timeout_s}s)"
+
+    if github.merge_pr(repo, pr_url, squash=squash, subject=title):
         git(["checkout", into], repo)
         if _origin_url(repo):
             git(["pull", "--ff-only", "origin", into], repo)
+        _delete_remote_branch(repo, branch, into)
         sha = git(["rev-parse", "HEAD"], repo)
-        return {"mode": "pr", "pr_url": pr_url, "merged": True, "sha": sha, "pr_open": False}
+        result = {"mode": "pr", "pr_url": pr_url, "merged": True, "sha": sha, "pr_open": False}
+        return {**result, "error": note} if note else result
 
-    sha = merge_local(repo, branch, into, title)
+    blocked = getattr(github, "last_error", "")[-300:]
+    if github.wait_for_checks(repo, pr_url, 0, branch=branch) == "failed":  # blocked by CI after all
+        raise _reject(repo, into, github, pr_url)
+    sha = _merge(repo, branch, into, title, squash)
     return {"mode": "pr", "pr_url": pr_url, "merged": False, "sha": sha, "pr_open": True,
-            "error": getattr(github, "last_error", "")[-300:]}
+            "error": "; ".join(part for part in (note, blocked) if part)}
