@@ -1,13 +1,19 @@
 """Plan station (v2): spec + codebase notes -> ordered small tasks in `factory-logs/tasks.json`."""
 import json
 import re
+from dataclasses import asdict, replace
 from pathlib import PurePosixPath
 
 from v2.runctx2 import RunV2
 from v2.standards import guidance_for
+from v2.stations.accept import ac_ids
+from v2.stations.gates import looks_like_test
 from v2.stations.scout import CodebaseInfo
 from v2.stations.spec2 import NOTES_CHARS
 from v2.tasks import Task, save_tasks
+
+MAX_MERGED_FILES = 6  # a test-only task is not folded into its code task beyond this many files to edit
+DOC_SUFFIXES = {".md", ".mdx", ".rst", ".txt"}
 
 SYSTEM = """You are a software architect planning changes to an EXISTING codebase. Break the spec into a short ordered list of small tasks; each must fit one coding-assistant session.
 
@@ -24,6 +30,7 @@ Reply with a JSON array ONLY (no prose, no code fence). Each element is an objec
 
 Every acceptance criterion must be covered by some task. Reuse existing modules and conventions. Use at most {max_tasks} tasks.
 Every task must change files: never plan a task that only runs tests, typecheck, build, lint or a review (the factory runs all of those after every task). Keep a function, its export and its tests in ONE task; fewer, complete tasks are better than many tiny ones.
+Keep each task to at most about 5 files_to_edit (tests included): split a bigger piece of work into tasks that each deliver working, tested code. Never put the tests of a task's code in another task.
 The README must describe the new feature: put README.md in the files_to_edit of the last task (or of the one that finishes the feature)."""
 
 
@@ -97,10 +104,6 @@ def _parse_tasks(run: RunV2, reply: str) -> list[Task]:
         run.log.emit("decision", text=f"dropped {len(dropped)} check-only task(s) with no files to edit "
                                       f"({'; '.join(dropped)[:150]}) → the gates check every task anyway")
         items = editing
-    max_tasks = run.settings.limits.max_tasks
-    if len(items) > max_tasks:
-        run.log.emit("decision", text=f"plan has {len(items)} tasks → keeping the first {max_tasks}")
-        items = items[:max_tasks]
     new_ids = {}
     for number, item in enumerate(items, 1):
         old = str(item.get("id", ""))
@@ -120,22 +123,119 @@ def _parse_tasks(run: RunV2, reply: str) -> list[Task]:
             files_to_read=_clean_paths(run, task_id, item.get("files_to_read"), must_exist=True),
             acs=[str(a) for a in item.get("acs") or []], test_expectation=str(item.get("test_expectation", "")),
             no_test=bool(item.get("no_test", False)), depends_on=depends))
-    _tests_in_their_own_task(run, tasks)
+    tasks = _join_tests_with_code(run, tasks)
+    max_tasks = run.settings.limits.max_tasks
+    if len(tasks) > max_tasks:
+        run.log.emit("decision", text=f"plan has {len(tasks)} tasks → keeping the first {max_tasks}")
+        tasks = tasks[:max_tasks]
+    return _renumber(tasks)
+
+
+# ------------------------------------------------------------ code and its tests belong in one task
+
+def _is_test_only(task: Task) -> bool:
+    return bool(task.files_to_edit) and all(looks_like_test(f) for f in task.files_to_edit)
+
+
+def _is_docs_only(task: Task) -> bool:
+    return bool(task.files_to_edit) and all(PurePosixPath(f).suffix.lower() in DOC_SUFFIXES for f in task.files_to_edit)
+
+
+def _is_code_only(task: Task) -> bool:
+    return (not task.no_test and bool(task.files_to_edit) and not _is_docs_only(task)
+            and not any(looks_like_test(f) for f in task.files_to_edit))
+
+
+def _subject(path: str) -> str:
+    """What a file is about, by name: `calc` for calc.py, test_calc.py and calc.test.ts."""
+    name = PurePosixPath(path).name.split(".")[0].lower()
+    return re.sub(r"^tests?_|[_-]?(tests?|spec)$", "", name)
+
+
+def _covered_by(test: Task, tasks: list[Task], joined: set[str]) -> list[Task]:
+    """The code tasks a test-only task tests: by dependency, files or names, else by shared criteria. They are
+    code-only, or (`joined`) were so until another test-only task was merged into them."""
+    code = [t for t in tasks if _is_code_only(t) or t.id in joined]
+    subjects = {_subject(f) for f in test.files_to_edit} - {""}
+    direct = [t for t in code if t.id in test.depends_on or set(t.files_to_edit) & set(test.files_to_read)
+              or subjects & {_subject(f) for f in t.files_to_edit}]
+    return direct or [t for t in code if t.criteria() & test.criteria()] or (code if len(code) == 1 else [])
+
+
+def _union(*lists: list[str]) -> list[str]:
+    return list(dict.fromkeys(item for items in lists for item in items))
+
+
+def _merged(code: Task, test: Task) -> Task:
+    """The code task with the test task's work added."""
+    edit = _union(code.files_to_edit, test.files_to_edit)
+    return replace(code, goal=f"{code.goal}\n\nTests, in this same task: {test.goal}", files_to_edit=edit,
+                   files_to_read=[f for f in _union(code.files_to_read, test.files_to_read) if f not in edit],
+                   acs=_union(code.acs, test.acs), no_test=False,
+                   test_expectation=" ".join(_union([code.test_expectation], [test.test_expectation])).strip(),
+                   depends_on=[d for d in _union(code.depends_on, test.depends_on) if d not in (code.id, test.id)])
+
+
+def _merge_into(tasks: list[Task], code: Task, test: Task) -> list[Task] | None:
+    """The task list with `test` folded into `code`; None when that would be too big or break the order."""
+    joined = _merged(code, test)
+    if len(joined.files_to_edit) > MAX_MERGED_FILES:
+        return None
+    result, seen = [], set()
+    for task in tasks:
+        if task.id == test.id:
+            continue
+        task = joined if task.id == code.id else replace(
+            task, depends_on=_union([code.id if d == test.id else d for d in task.depends_on]))
+        if not set(task.depends_on) <= seen:  # it would need a later task (or itself)
+            return None
+        seen.add(task.id)
+        result.append(task)
+    return result
+
+
+def _join_tests_with_code(run: RunV2, tasks: list[Task]) -> list[Task]:
+    """Fold a test-only task into the code task it covers, so that no code is merged untested.
+
+    With several covered tasks the tests join the last one written before them (all the code exists by then);
+    the earlier ones, and the covered tasks of a test task that cannot be merged, need no test of their own."""
+    joined: set[str] = set()
+    for test in [t for t in tasks if _is_test_only(t)]:
+        order = [t.id for t in tasks]
+        covered = _covered_by(test, tasks, joined)
+        before = [t for t in covered if order.index(t.id) < order.index(test.id)]
+        target = before[-1] if before else covered[0] if covered else None
+        merged = _merge_into(tasks, target, test) if target else None
+        if merged:
+            tasks = merged
+            joined.add(target.id)
+            run.log.emit("decision", text=f"plan: merged test-only task {test.id} into {target.id} → code and its "
+                                          "tests are one task")
+            untested = before[:-1]
+        else:
+            untested = covered
+        for task in tasks:
+            if task.id in {t.id for t in untested} and _is_code_only(task):
+                task.no_test = True
+                run.log.emit("decision", text=f"{task.id}: its tests are planned in "
+                                              f"{target.id if merged else test.id} → no test change required here")
+    for task in tasks:
+        if _is_docs_only(task) and not task.no_test:
+            task.no_test = True
+            run.log.emit("decision", text=f"{task.id}: documentation only → no test change required")
     return tasks
 
 
-def _tests_in_their_own_task(run: RunV2, tasks: list[Task]) -> None:
-    """When the plan puts tests in a task of their own, a code-only task cannot add a test (it may only edit its
-    own files): it must not be failed for "no test changed". The test task and Accept still check the code."""
-    from v2.stations.gates import looks_like_test
-    test_tasks = [t for t in tasks if any(looks_like_test(f) for f in t.files_to_edit)]
-    for task in tasks:
-        if task.no_test or not task.files_to_edit or any(looks_like_test(f) for f in task.files_to_edit):
-            continue
-        if test_tasks:
-            task.no_test = True
-            run.log.emit("decision", text=f"{task.id}: tests are planned in their own task "
-                                          f"({', '.join(t.id for t in test_tasks)}) → no test change required here")
+def _renumber(tasks: list[Task]) -> list[Task]:
+    """Ids T01, T02, ... in order again, `depends_on` following."""
+    ids = {t.id: f"T{number:02d}" for number, t in enumerate(tasks, 1)}
+    return [replace(t, id=ids[t.id], depends_on=[ids[d] for d in t.depends_on]) for t in tasks]
+
+
+def uncovered_acs(spec: str, tasks: list[Task]) -> list[str]:
+    """The spec's criteria that no task lists."""
+    listed = {ac for t in tasks for ac in t.criteria()}
+    return [ac for ac in ac_ids(spec) if ac not in listed]
 
 
 def _fallback_task(spec: str) -> Task:
@@ -144,6 +244,28 @@ def _fallback_task(spec: str) -> Task:
     goal = (match.group(1).strip() if match else "") or spec.strip()[:500]
     acs = list(dict.fromkeys(re.findall(r"AC\d+", spec)))
     return Task("T01", "Implement the feature", goal, [], [], acs, "Add or update tests covering the acceptance criteria.")
+
+
+def _cover_all_criteria(run: RunV2, spec: str, tasks: list[Task], system: str, prompt: str) -> list[Task]:
+    """Every criterion needs a task: ask once for a plan that covers the missing ones, then log what is left."""
+    missing = uncovered_acs(spec, tasks)
+    if not missing:
+        return tasks
+    run.log.emit("decision", text=f"plan: no task covers {', '.join(missing)} → asking for a repair")
+    repair = (f"{prompt}\nYour previous plan:\n{json.dumps([asdict(t) for t in tasks], ensure_ascii=False)}\n\n"
+              f"No task lists these acceptance criteria in its \"acs\": {', '.join(missing)}. Reply with the full "
+              "JSON array again, in which every criterion is covered by some task.")
+    try:
+        repaired = _parse_tasks(run, run.call("planner", "plan", system, repair))
+    except Exception as error:  # a usable plan is already there: keep it
+        run.log.emit("decision", text=f"plan: the repair is not usable ({type(error).__name__}) → keeping the plan")
+        repaired = tasks
+    if len(uncovered_acs(spec, repaired)) < len(missing):
+        tasks = repaired
+    still_missing = uncovered_acs(spec, tasks)
+    if still_missing:
+        run.log.emit("decision", text=f"plan: still no task for {', '.join(still_missing)} → Accept checks them")
+    return tasks
 
 
 def make_tasks(run: RunV2, spec: str, info: CodebaseInfo) -> list[Task]:
@@ -171,6 +293,7 @@ def make_tasks(run: RunV2, spec: str, info: CodebaseInfo) -> list[Task]:
             run.log.emit("decision", text=f"task plan still invalid ({second_error}) → fallback to one task")
             tasks = [_fallback_task(spec)]
             fell_back = True
+    tasks = _cover_all_criteria(run, spec, tasks, system, prompt)
     save_tasks(run, tasks)
     run.log.emit("station_finished", station="plan", status="fallback" if fell_back else "passed")
     return tasks
