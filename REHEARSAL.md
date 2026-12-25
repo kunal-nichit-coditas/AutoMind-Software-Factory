@@ -258,8 +258,8 @@ Recovery:
 - Crash or Ctrl+C: a `CRASHED` report is sent, REPORT.md written and the run's `factory-logs/` record committed on its
   branch (`chore(factory): crashed run record`), then the factory checks out the default branch. If checkout
   refuses (the Decisions feed then shows the command): `git stash -u` then `git checkout main`. Re-running the same
-  command is safe: it starts a new `automind/run-*` branch from the default branch (earlier run branches are left
-  untouched). **Re-submit any change request already received** (the new run starts from the problem statement).
+  command continues the interrupted run with its open tasks (change requests already applied are kept); add `--fresh` to
+  start from the problem statement again.
 - Refusal "uncommitted changes": run `git stash -u` (or commit) in the repo, then rerun.
 - Refusal "on the factory branch automind/...": `git checkout main` (the default branch), then rerun.
 - Reports not arriving: see `factory-logs/reports.jsonl` and the Decisions feed (failures are logged, never fatal).

@@ -137,7 +137,10 @@ def _accept_phase(run: RunV2, record: RunRecord, engine: CodeEngine, info: Codeb
                   inbox: ChangeInbox, reporter, follow_ups: bool) -> None:
     """Accept the finished work; with `follow_ups`, unmet criteria (or failing tests) get one follow-up loop if
     time allows."""
-    if not any(t.status == "done" for t in record.tasks) and not diff(run.repo, run.base_sha, skip="factory-logs"):
+    # tasks rejected by their gates or review get a second chance through the follow-ups, crashed ones do not
+    rejected = follow_ups and any(t.status == "failed" and not t.notes.startswith(CRASH_NOTE) for t in record.tasks)
+    if (not rejected and not any(t.status == "done" for t in record.tasks)
+            and not diff(run.repo, run.base_sha, skip="factory-logs")):
         run.log.emit("decision", text="no task finished and nothing changed → nothing to accept")
         return
     record.acceptance = accept(run, record.spec, info, run.integration_branch, record.default)
