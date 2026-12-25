@@ -1,6 +1,6 @@
 """Deterministic gates: checks every task's change must pass before any AI review.
 
-In order: protected paths are reverted, the change must not be empty, existing tests
+In order: protected paths are reverted, the change must not be empty (nor consist of empty files), existing tests
 must not be deleted, lint must not get worse, tests must not gain new failures or
 disappear (compared with Scout's baseline), a code task must add or change a test, and the
 change must not ADD something an applicable project standard forbids (e.g. another login library).
@@ -14,7 +14,7 @@ from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 
 from v2.commands import failing_test_ids, parse_test_counts, run_cmd
-from v2.engine import changed_files
+from v2.engine import EMPTY_MARKERS, changed_files
 from v2.repo import exclude_locally, revert_paths, tracked_files, working_change
 from v2.standards import applicable_standards, enforced, find_violations
 from v2.runctx2 import RunV2
@@ -42,6 +42,7 @@ class GateResult:
     ok: bool
     lint_ok: bool = True
     tests_ok: bool = True
+    tests_run: bool = False  # tests were really executed; without it, `tests_ok` only means "nothing blocks"
     new_failures: list[str] = field(default_factory=list)
     test_touched: bool = False
     protected_touched: list[str] = field(default_factory=list)
@@ -72,6 +73,11 @@ def is_protected(path: str, task: Task) -> bool:
         elif fnmatch(name, rule):
             return True
     return False
+
+
+def _is_blank(path: Path) -> bool:
+    """True for a file with nothing but whitespace in it."""
+    return path.is_file() and not path.read_bytes().strip()
 
 
 def _tail(text: str) -> str:
@@ -115,8 +121,16 @@ def run_gates(run: RunV2, task: Task, info: CodebaseInfo, base: str) -> GateResu
     if not changed:
         result.output = "no changes: the edit produced an empty diff (after reverting protected paths)."
         return _finish(run, task, result, "no changes")
+    blank = [p for p in changed if _is_blank(Path(run.repo) / p)]
+    if len(blank) == len(changed):
+        result.output = f"no real change: every changed file is empty ({', '.join(blank)}). Write the implementation."
+        return _finish(run, task, result, "no real change")
+    empty = [p for p in blank if PurePosixPath(p).name not in EMPTY_MARKERS]
 
     problems = []
+    if empty:
+        problems.append(f"These files are empty: {', '.join(empty)}. Write their complete content "
+                        "(or delete a file that is not needed).")
     if manifest_changed and info.commands.get("install"):  # a new dependency: install it (lockfile updated)
         install = _unfrozen(info.commands["install"])
         res = run_cmd(install, run.repo, run.settings.timeouts.install_s)
@@ -163,7 +177,7 @@ def run_gates(run: RunV2, task: Task, info: CodebaseInfo, base: str) -> GateResu
         run.log.emit("decision", text=f"{task.id}: tests unavailable → lint + review only")
 
     # --- Gate 6: a code task adds or changes a (non-empty) test -----------------------------------
-    result.test_touched = any(looks_like_test(p) and (Path(run.repo) / p).stat().st_size > 0 for p in present)
+    result.test_touched = any(looks_like_test(p) and p not in blank for p in present)
     if test_required and not result.test_touched:
         problems.append("no test was added or changed: add or update a test for this task "
                         f"({task.test_expectation or 'cover the acceptance criteria'}).")
@@ -179,18 +193,19 @@ def run_gates(run: RunV2, task: Task, info: CodebaseInfo, base: str) -> GateResu
         for message in result.standards_violations:
             run.log.emit("decision", text=f"{task.id}: {message}")
 
-    result.ok = (result.tests_ok and not lint_blocks and not deleted_tests and result.standards_ok
+    result.ok = (not empty and result.tests_ok and not lint_blocks and not deleted_tests and result.standards_ok
                  and (result.test_touched or not test_required))
     result.output = "\n\n".join(problems)
-    return _finish(run, task, result, _notes(result, lint_blocks, test_required, deleted_tests, bool(standards)))
+    return _finish(run, task, result, _notes(result, lint_blocks, test_required, deleted_tests, bool(standards), empty))
 
 
 def check_tests(run: RunV2, info: CodebaseInfo, result: GateResult) -> tuple[bool, str, str]:
-    """Run the tests; return (ok, reason, output). Fills result.new_failures.
+    """Run the tests; return (ok, reason, output). Fills result.new_failures, tests_counts and tests_run.
 
     A non-zero exit passes only when it is explained by failures that were already failing at baseline.
     """
-    tests = run_cmd(info.commands.get("test", ""), run.repo, run.settings.timeouts.test_s, GATE_ENV)
+    command = info.commands.get("test", "")
+    tests = run_cmd(command, run.repo, run.settings.timeouts.test_s, GATE_ENV)
     if tests.timed_out:
         return False, "timed out", tests.output
     counts = parse_test_counts(tests.output)
@@ -198,6 +213,8 @@ def check_tests(run: RunV2, info: CodebaseInfo, result: GateResult) -> tuple[boo
     failing_now = failing_test_ids(tests.output)
     result.new_failures = sorted(failing_now - set(info.baseline_failing))
     baseline_total = info.baseline_passed + info.baseline_failed
+    # no counts: believe exit code 0 only from a runner that printed none at baseline either (e.g. `mvn -q`)
+    result.tests_run = sum(counts) > 0 if counts else bool(command.strip()) and tests.ok and not baseline_total
     if counts and baseline_total and sum(counts) < baseline_total:
         return False, f"tests disappeared ({baseline_total} → {sum(counts)})", tests.output
     if tests.ok:
@@ -213,11 +230,19 @@ def check_tests(run: RunV2, info: CodebaseInfo, result: GateResult) -> tuple[boo
     return True, "", tests.output
 
 
+def _tests_note(result: GateResult) -> str:
+    if not result.tests_run:
+        return "tests NOT RUN" + ("" if result.tests_ok else " (the test command failed)")
+    return "tests ok" if result.tests_ok else "tests FAILED"
+
+
 def _notes(result: GateResult, lint_blocks: bool, test_required: bool, deleted_tests: list[str],
-           standards_checked: bool = False) -> str:
+           standards_checked: bool = False, empty: list[str] | None = None) -> str:
     """A one-line summary for the event stream, the review and the PR body."""
     parts = [f"lint {'ok' if result.lint_ok else ('FAILED' if lint_blocks else 'failing (as at baseline)')}",
-             f"tests {'ok' if result.tests_ok else 'FAILED'}"]
+             _tests_note(result)]
+    if empty:
+        parts.append(f"empty files: {', '.join(empty)}")
     if standards_checked:
         parts.append(f"standards {'ok' if result.standards_ok else 'FAILED'}")
     if result.new_failures:
@@ -234,6 +259,7 @@ def _notes(result: GateResult, lint_blocks: bool, test_required: bool, deleted_t
 def _finish(run: RunV2, task: Task, result: GateResult, notes: str) -> GateResult:
     result.summary = notes
     run.log.emit("gate_result", id=task.id, ok=result.ok, lint_ok=result.lint_ok, tests_ok=result.tests_ok,
+                 tests_run=result.tests_run,
                  new_failures=result.new_failures, test_touched=result.test_touched,
                  available=result.tests_counts is not None,
                  passed=result.tests_counts[0] if result.tests_counts else 0,
