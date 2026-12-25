@@ -1,9 +1,12 @@
 """Task review: a reviewer model reads one task's diff and approves it or asks for changes."""
 from __future__ import annotations
 
+import re
+
 from stations.s5_review import parse_verdict
 from v2.runctx2 import RunV2
 from v2.standards import guidance_for
+from v2.stations.accept import ac_lines
 from v2.stations.scout import CodebaseInfo
 from v2.tasks import Task
 
@@ -14,16 +17,29 @@ existing codebase. You get the task (goal, acceptance criteria, test expectation
 conventions, the results of the deterministic gates (lint, tests) and the diff.
 
 - Check each acceptance criterion listed for this task: is it met by the diff? Is it tested?
-- A defect is: a listed criterion not met, a bug or crash, a missing test the task asked for,
-  or a clear break of the codebase's conventions.
-- List each required change concretely (file, what is wrong, what to do).
+- CHANGES_REQUESTED throws the work away if it is not resolved. Use it ONLY for a defect: a listed criterion
+  (or a test the task asked for) that is not met, a real bug you can point at in the diff,
+  or an empty or missing implementation.
 - Treat a violation of an applicable project standard as a defect.
-- Never request changes for taste. Put optional ideas under "Notes (non-blocking)" and still approve.
+- For each defect name the file and the problem, and say what to do. If you cannot, it is not a defect.
+- Style, naming, refactoring, extra tests, extra features and doubts are never defects: put them under
+  "Notes (non-blocking)" and still approve.
+- Do not request changes for code you cannot see because the diff is marked as truncated.
+- "tests NOT RUN" in the gate results means nothing was executed: read the code with extra care, but that
+  alone is not a defect.
 - The last line of your reply must be exactly `VERDICT: APPROVE` or `VERDICT: CHANGES_REQUESTED`."""
 
 
-def _prompt(task: Task, diff: str, info: CodebaseInfo, gate_summary: str, standards: str = "") -> str:
-    acs = "\n".join(f"- {ac}" for ac in task.acs) or "- (none listed)"
+def criteria_text(run: RunV2, task: Task) -> list[str]:
+    """The task's acceptance criteria in words: ids (`AC1`) are replaced by their line in the spec.
+    An unknown id, or any id when there is no spec, stays as it is."""
+    spec = run.factory_dir / "02-spec.md"
+    lines = ac_lines(spec.read_text(encoding="utf-8")) if spec.is_file() else {}
+    return [re.sub(r"^\d+[.)]\s*", "", lines.get(ac.strip(), ac)) for ac in task.acs]
+
+
+def _prompt(task: Task, diff: str, info: CodebaseInfo, gate_summary: str, standards: str, criteria: list[str]) -> str:
+    acs = "\n".join(f"- {ac}" for ac in criteria) or "- (none listed)"
     if len(diff) > DIFF_CHARS:
         diff = diff[:DIFF_CHARS] + "\n... [diff truncated]"
     return (f"## Task {task.id}: {task.title}\n{task.goal}\n\n"
@@ -40,7 +56,8 @@ def review_task(run: RunV2, task: Task, diff: str, info: CodebaseInfo, gate_summ
 
     A reply without a verdict line counts as CHANGES_REQUESTED.
     """
-    text = run.call("reviewer", "review", SYSTEM, _prompt(task, diff, info, gate_summary, guidance_for(info, run.settings)))
+    prompt = _prompt(task, diff, info, gate_summary, guidance_for(info, run.settings), criteria_text(run, task))
+    text = run.call("reviewer", "review", SYSTEM, prompt)
     verdict = parse_verdict(text)
     if verdict is None:
         verdict = "CHANGES_REQUESTED"

@@ -205,3 +205,115 @@ def test_agent_rule_files_found_at_package_root_and_in_agents(tmp_path):
     assert agent_rule_files(tmp_path) == ["apps/web/node_modules/@acme/ui/agents/rules.md",
                                           "apps/web/node_modules/@acme/ui/llms.txt"]
     assert agent_rule_files(None) == []
+
+
+# ------------------------------------------------------------------ an edit that did not really happen
+
+USAGE = "\nTokens: 9.8k sent, 150 received.\n"
+TOKEN_LIMIT = ("(Composing.)\n\nLet me write.\n\n\nModel openai/deepseek/deepseek-v4.1-flash has hit a token limit!\n"
+               "Token counts below are approximate.\n")
+# the end of two real replies, wrapped at 80 columns the way Aider prints them
+ASKS_DEFAULTS = ("► **THINKING**\nWould you like tea?\n► **ANSWER**\n\nI've read the task. There are five blockers.\n\n"
+                 "Once you answer these I'll make the change. If you'd rather I proceed now, tell\nme to use these defaults"
+                 " and I will.\n" + USAGE)
+ASKS_TO_ADD = ("After reviewing the code, I don't see any errors.\n\nWould you\nlike to add `tsconfig.json` to the chat "
+               "so I can verify it?\n" + USAGE)
+NOTHING_NEEDED = ("► **THINKING**\nShould I ask? Could you confirm?\n► **ANSWER**\n\ncalc.py already has `mul` and its test, "
+                  "so no change is needed. Let me know if you need anything else.\n" + USAGE)
+
+
+def scripted_edits(tmp_path, monkeypatch, steps, edit_format="whole", proxy=None):
+    """An AiderEngine whose `aider` is a list of `(log, {path: content})` steps; returns (engine, run, repo, argvs)."""
+    repo = make_python_repo(tmp_path)
+    settings = make_settings(edit_format)
+    run, todo, argvs = make_run(repo, settings), list(steps), []
+
+    def fake_run_args(args, cwd, timeout, env):
+        argvs.append(args)
+        log, files = todo.pop(0)
+        for rel, text in files.items():
+            (cwd / rel).write_text(text, encoding="utf-8")
+        return CmdResult(True, 0, log, 0.1, False)
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/aider")
+    monkeypatch.setattr(engine_mod, "run_args", fake_run_args)
+    return AiderEngine(settings, proxy or StubProxy()), run, repo, argvs
+
+
+def test_unfilled_placeholders_are_removed_even_when_aider_exits_ok(tmp_path, monkeypatch):
+    eng, run, repo, _ = scripted_edits(tmp_path, monkeypatch, [(TOKEN_LIMIT, {})])
+    result = eng.edit(run, make_task(files_to_edit=["new/deep/a.py", "new/b.py", "calc.py"]), "x")
+    assert result.ok and result.truncated and not result.asked_questions and not result.clean
+    assert result.changed_files == []
+    assert not (repo / "new").exists()  # the folders made for the placeholders are gone too
+
+
+def test_filled_files_stay_and_existing_folders_are_kept(tmp_path, monkeypatch):
+    eng, run, repo, _ = scripted_edits(tmp_path, monkeypatch, [("Applied edit" + USAGE, {"new/a.py": "x = 1\n"})])
+    (repo / "kept").mkdir()
+    task = make_task(files_to_edit=["new/a.py", "new/__init__.py", "new/b.py", "kept/c.py"])
+    result = eng.edit(run, task, "x")
+    assert result.clean and sorted(result.changed_files) == ["new/__init__.py", "new/a.py"]
+    assert not (repo / "new/b.py").exists() and (repo / "kept").is_dir()
+
+
+def test_marker_placeholders_alone_are_not_a_change(tmp_path, monkeypatch):
+    eng, run, repo, _ = scripted_edits(tmp_path, monkeypatch, [(TOKEN_LIMIT, {})])
+    assert eng.edit(run, make_task(files_to_edit=["pkg/__init__.py"]), "x").changed_files == []
+    assert not (repo / "pkg").exists()
+
+
+@pytest.mark.parametrize("log, asked", [(ASKS_DEFAULTS, True), (ASKS_TO_ADD, True), (NOTHING_NEEDED, False)])
+def test_a_reply_that_asks_instead_of_editing_is_recognised(tmp_path, monkeypatch, log, asked):
+    eng, run, _, _ = scripted_edits(tmp_path, monkeypatch, [(log, {})])
+    result = eng.edit(run, make_task(), "x")
+    assert result.asked_questions is asked and result.clean is not asked
+
+
+def test_questions_do_not_matter_when_files_were_changed(tmp_path, monkeypatch):
+    eng, run, _, _ = scripted_edits(tmp_path, monkeypatch, [(ASKS_TO_ADD, {"calc.py": "x = 1\n"})])
+    assert eng.edit(run, make_task(), "x").clean
+
+
+def test_questions_count_when_only_an_earlier_attempt_changed_files(tmp_path, monkeypatch):
+    eng, run, _, _ = scripted_edits(tmp_path, monkeypatch, [("ok" + USAGE, {"calc.py": "x = 1\n"}), (ASKS_TO_ADD, {})])
+    assert eng.edit(run, make_task(), "x").clean
+    second = eng.edit(run, make_task(), "x")
+    assert second.asked_questions and second.changed_files == ["calc.py"]
+
+
+@pytest.mark.parametrize("log", ["litellm.APIError: down", "Empty response received from LLM.\nTokens: 9k sent, 0 received.",
+                                 "Sure." + USAGE + "Only 3 reflections allowed, stopping."])
+def test_a_run_without_a_usable_reply_is_not_clean(tmp_path, monkeypatch, log):
+    eng, run, _, _ = scripted_edits(tmp_path, monkeypatch, [(log, {})])
+    assert not eng.edit(run, make_task(), "x").clean
+
+
+def test_the_attempt_after_a_truncated_one_differs(tmp_path, monkeypatch):
+    class BackupProxy(StubProxy):
+        def __init__(self):
+            super().__init__()
+            self.moved = []
+
+        def use_backup(self, role):
+            self.moved.append(role)
+            return "backup-1"
+
+    proxy, done = BackupProxy(), ("ok" + USAGE, {"calc.py": "x = 1\n"})
+    eng, run, repo, argvs = scripted_edits(tmp_path, monkeypatch, [(TOKEN_LIMIT, {}), done, done], proxy=proxy)
+    eng.edit(run, make_task(), "x")
+    assert proxy.moved == []  # nothing moves until there is a next attempt
+    eng.edit(run, make_task(), "x")
+    eng.edit(run, make_task(id="T2"), "x")  # another task keeps the configured format
+    assert [a[a.index("--edit-format") + 1] for a in argvs] == ["whole", "diff", "whole"]
+    assert proxy.moved == ["coder"]
+    texts = [e["text"] for e in events(repo) if e["type"] == "decision"]
+    assert any("T1" in t and "whole → diff" in t and "backup-1" in t for t in texts)
+
+
+def test_truncation_without_use_backup_on_the_proxy(tmp_path, monkeypatch):
+    done = ("ok" + USAGE, {"calc.py": "x = 1\n"})
+    eng, run, _, argvs = scripted_edits(tmp_path, monkeypatch, [(TOKEN_LIMIT, {}), done], edit_format="diff")
+    eng.edit(run, make_task(), "x")
+    assert eng.edit(run, make_task(), "x").clean
+    assert argvs[1][argvs[1].index("--edit-format") + 1] == "diff"

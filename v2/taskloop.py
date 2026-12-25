@@ -2,15 +2,15 @@
 
 For one task: branch from the integration branch → the code engine edits → deterministic
 gates (fix attempts feed the gate output back) → AI review (with a bounded rework) →
-commit → PR / merge into the integration branch. A task that cannot pass its gates, or
-crashes, is thrown away: its branch is deleted and the integration branch is left exactly
+commit → PR / merge into the integration branch. A task that cannot pass its gates or its
+review, or crashes, is thrown away: its branch is deleted and the integration branch is left exactly
 as it was, so the run carries on with the next task.
 """
 from __future__ import annotations
 
 import re
 
-from v2.engine import CodeEngine
+from v2.engine import CodeEngine, EditResult
 from v2.engine import changed_files as engine_changed_files
 from v2.repo import (GitError, GitHub, clean_worktree, commit_all, exclude_locally, git, integrate, revert_paths,
                      start_branch, tracked_files, working_change)
@@ -18,20 +18,23 @@ from v2.runctx2 import RunV2
 from v2.standards import guidance_for
 from v2.stations.deliver import LIVE_FILES
 from v2.stations.gates import GateResult, looks_like_test, run_gates
-from v2.stations.review2 import review_task
+from v2.stations.review2 import criteria_text, review_task
 from v2.stations.scout import CodebaseInfo
 from v2.tasks import Task, save_tasks
 
 REVIEW_IN_PR_CHARS = 1500
+REVIEW_IN_NOTES_CHARS = 400
 REWORK_ATTEMPTS = 2  # edit attempts allowed for one review rework round
 CRASH_NOTE = "crashed"  # a failed task's notes start with this when it crashed (vs. failing its gates)
 
 
 # ------------------------------------------------------------------ what the coder is told
 
-def build_instructions(task: Task, info: CodebaseInfo, attempt_feedback: str, settings=None) -> str:
-    """The message for the code engine: the task, its tests, the house style, the rules, past feedback."""
-    acs = "\n".join(f"- {ac}" for ac in task.acs) or "- (none listed)"
+def build_instructions(task: Task, info: CodebaseInfo, attempt_feedback: str, settings=None,
+                       criteria: list[str] | None = None) -> str:
+    """The message for the code engine: the task, its tests, the house style, the rules, past feedback.
+    `criteria` is the full text of the acceptance criteria (default: `task.acs` as they are)."""
+    acs = "\n".join(f"- {ac}" for ac in criteria or task.acs) or "- (none listed)"
     if task.no_test:
         tests = "No test change is required for this task."
         test_rule = "- Keep the existing tests passing."
@@ -49,6 +52,9 @@ def build_instructions(task: Task, info: CodebaseInfo, attempt_feedback: str, se
         f"## Tests\n{tests}",
         f"## Codebase conventions (from factory-logs/01-codebase.md)\n{info.conventions() or '(none recorded)'}",
         "## Rules\n"
+        "- Work autonomously and never ask questions: nobody can answer. Where something is unclear, choose the\n"
+        "  most reasonable option consistent with this codebase and implement it.\n"
+        "- Every new file listed under Edit must contain a complete implementation: no empty files, no stubs.\n"
         "- Follow the existing style, naming and structure of this codebase; keep the change small.\n"
         f"{test_rule}\n"
         "- Never edit factory-logs/, CI config (.github/) or lockfiles.\n"
@@ -77,10 +83,23 @@ def branch_name(task: Task) -> str:
     return f"automind/{task_label(task)}-{slug}"
 
 
+def unfinished_feedback(edit: EditResult) -> str:
+    """Why this edit cannot count as finished work, in words for the next attempt ("" when it can)."""
+    if edit.truncated:
+        return ("Your reply was cut off at the output limit before the work was complete. Do not deliberate at "
+                "length: write the files straight away. Files changed so far are kept: check that they are "
+                "complete and finish the rest.")
+    if edit.asked_questions:
+        return ("You asked for clarification and changed no file. Nobody can answer questions: choose the most "
+                "reasonable option consistent with the codebase, and implement it now. If the task is already "
+                "fully implemented, say so without asking anything.")
+    return ""
+
+
 # ------------------------------------------------------------------ the loop
 
 class TaskFailed(Exception):
-    """The task cannot be finished (gates keep failing, merge refused); the message says why."""
+    """The task cannot be finished (gates keep failing, review not satisfied, merge refused); the message says why."""
 
 
 def run_task(run: RunV2, task: Task, engine: CodeEngine, info: CodebaseInfo, integration: str,
@@ -134,11 +153,11 @@ def _build_and_merge(run: RunV2, task: Task, engine: CodeEngine, info: CodebaseI
         git(["checkout", integration], run.repo)
         return {"mode": "none", "pr_url": None, "merged": False, "sha": None, "pr_open": False}
     if not gate.ok:
-        raise TaskFailed(f"gates still failing after {attempts.count} attempt(s)")
+        raise TaskFailed(f"gates still failing after {attempts.count} attempt(s) ({gate.summary})")
 
     # --- Phase 3: AI review, with at most `review_reworks` rework rounds ----------------------
     files, diff = working_change(run.repo, base)
-    verdict, review = _review(run, task, diff, info, gate.summary)
+    verdict, review = _review(run, task, diff, info, gate)
     for rework in range(1, limits.review_reworks + 1):
         if verdict != "CHANGES_REQUESTED":
             break
@@ -146,28 +165,33 @@ def _build_and_merge(run: RunV2, task: Task, engine: CodeEngine, info: CodebaseI
         gate = attempts.code_until_green(feedback=f"The reviewer requested changes:\n\n{review}",
                                          max_attempts=REWORK_ATTEMPTS)
         if not gate.ok:
-            raise TaskFailed("gates failing after the review rework")
+            raise TaskFailed(f"gates failing after the review rework ({gate.summary}); "
+                             f"outstanding review: {review_excerpt(review)}")
         files, diff = working_change(run.repo, base)
-        verdict, review = _review(run, task, diff, info, gate.summary)
+        verdict, review = _review(run, task, diff, info, gate)
     if verdict == "CHANGES_REQUESTED":
-        run.log.emit("decision", text=f"{task.id}: review still requests changes after {limits.review_reworks} "
-                                      "rework(s) → merging anyway (gates pass); the review is in the PR")
+        raise TaskFailed(f"review still requests changes after {limits.review_reworks} rework(s): "
+                         f"{review_excerpt(review)}")
 
     # --- Phase 4: commit (with the factory's notes, not the live logs) and integrate ----------
     title = f"feat({task_label(task)}): {task.title}"
     commit_all(run.repo, title, exclude=LIVE_FILES)
-    body = pr_body(task, files, gate, attempts.count, verdict, review)
+    body = pr_body(task, files, gate, attempts.count, verdict, review, criteria_text(run, task))
     try:
         return integrate(run.repo, branch, integration, title, body, github)
     except GitError as exc:
         raise TaskFailed(f"could not merge: {str(exc)[-300:]}") from exc
 
 
-def _review(run: RunV2, task: Task, diff: str, info: CodebaseInfo, gate_summary: str) -> tuple[str, str]:
-    """The AI review; when the reviewer model is down, the gates (which passed) decide: UNAVAILABLE."""
+def _review(run: RunV2, task: Task, diff: str, info: CodebaseInfo, gate: GateResult) -> tuple[str, str]:
+    """The AI review; when the reviewer model is down, the gates (which passed) decide: UNAVAILABLE.
+    Without a reviewer and without a test run nobody has checked the work, so the task fails."""
     try:
-        return review_task(run, task, diff, info, gate_summary)
+        return review_task(run, task, diff, info, gate.summary)
     except Exception as error:
+        if not gate.tests_run:
+            raise TaskFailed(f"review unavailable ({type(error).__name__}) and tests did not run: "
+                             "nothing has verified this task") from error
         run.log.emit("decision", text=f"{task.id}: review unavailable ({type(error).__name__}) → merging (gates passed)")
         return "UNAVAILABLE", f"(the AI review was unavailable: {type(error).__name__}; the gates passed)"
 
@@ -183,8 +207,9 @@ class _Attempts:
     def code_until_green(self, feedback: str, max_attempts: int) -> GateResult:
         """`feedback` is the reason for this round (empty, or the review); gate output is added per fix."""
         run, task = self.run, self.task
-        gate = GateResult(ok=False, output="no attempt was made")
-        next_feedback = feedback
+        gate = GateResult(ok=False, output="no attempt was made", summary="no attempt was made")
+        criteria = criteria_text(run, task)
+        next_feedback, gate_failures = feedback, ""
         for _ in range(max_attempts):
             if run.deadline_passed():
                 run.log.emit("decision", text=f"{task.id}: deadline passed → no more attempts")
@@ -192,22 +217,30 @@ class _Attempts:
             self.count += 1
             run.log.emit("task_started", id=task.id, title=task.title, attempt=self.count)
 
-            edit = self.engine.edit(run, task, build_instructions(task, self.info, next_feedback, run.settings))
+            edit = self.engine.edit(run, task, build_instructions(task, self.info, next_feedback, run.settings,
+                                                                    criteria))
             if not edit.ok:
                 run.log.emit("decision", text=f"{task.id}: code engine failed on attempt {self.count} "
                                               f"({edit.log.strip()[-200:]}) → checking what it left anyway")
             reverted = self._restore_frozen_tests()
 
-            gate = run_gates(run, task, self.info, self.base)
+            unfinished = unfinished_feedback(edit)
+            if unfinished:  # not worth running the gates: even if they pass, the work is not complete
+                what = "was cut off at the token limit" if edit.truncated else "asked questions instead of editing"
+                run.log.emit("decision", text=f"{task.id}: the coder {what} → attempt {self.count} failed")
+                gate = GateResult(ok=False, output=unfinished, summary=f"the coder {what}")
+            else:
+                gate = run_gates(run, task, self.info, self.base)
+                gate_failures = "Gate failures:\n" + gate.output
             if gate.ok:
                 return gate
-            if gate.summary == "no changes" and edit.ok and not feedback:
+            if (gate.summary == "no changes" and edit.clean and not feedback
+                    and not reverted and not gate.protected_touched):
                 self.nothing_to_do = True  # the coder ran fine and found nothing to change: earlier tasks did it
                 return gate
             frozen = (f"Your changes to these existing test files were reverted (they are read-only): "
                       f"{', '.join(reverted)}. Put new tests in a new test file." if reverted else "")
-            next_feedback = "\n\n".join(part for part in (feedback, frozen, "Gate failures:\n" + gate.output)
-                                         if part)
+            next_feedback = "\n\n".join(part for part in (feedback, frozen, unfinished, gate_failures) if part)
         return gate
 
     def _restore_frozen_tests(self) -> list[str]:
@@ -227,9 +260,16 @@ class _Attempts:
 
 # ------------------------------------------------------------------ helpers
 
-def pr_body(task: Task, files: list[str], gate: GateResult, attempts: int, verdict: str, review: str) -> str:
+def review_excerpt(review: str) -> str:
+    """The start of the review on one line, without the verdict: short enough for a task's notes."""
+    text = " ".join(line.strip() for line in review.splitlines() if "VERDICT:" not in line.upper() and line.strip())
+    return text if len(text) <= REVIEW_IN_NOTES_CHARS else text[:REVIEW_IN_NOTES_CHARS] + "…"
+
+
+def pr_body(task: Task, files: list[str], gate: GateResult, attempts: int, verdict: str, review: str,
+            criteria: list[str] | None = None) -> str:
     """What a human reviewer of the PR needs: goal, ACs, files, gate results, the AI review."""
-    acs = "\n".join(f"- {ac}" for ac in task.acs) or "- (none listed)"
+    acs = "\n".join(f"- {ac}" for ac in criteria or task.acs) or "- (none listed)"
     changed = "\n".join(f"- `{path}`" for path in files) or "- (none)"
     excerpt = review.strip()[:REVIEW_IN_PR_CHARS]
     if len(review.strip()) > REVIEW_IN_PR_CHARS:
