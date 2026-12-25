@@ -32,6 +32,7 @@ def test_gates_pass_for_code_plus_test(tmp_path):
     assert result.new_failures == [] and result.protected_touched == []
     gate = events(repo, "gate_result")[-1]
     assert gate["ok"] and gate["id"] == "T01"
+    assert result.tests_run and gate["tests_run"] and "tests ok" in result.summary
     assert gate["available"] and gate["passed"] >= 1 and gate["failed"] == 0
 
 
@@ -109,7 +110,9 @@ def test_tests_unavailable_means_lint_and_review_only(tmp_path):
     base = head(repo)
     write(repo, "calc.py", MUL_CODE)
     result = run_gates(run, make_task(), make_info(tests_available=False), base)
-    assert result.ok and result.tests_ok
+    assert result.ok and result.tests_ok and not result.tests_run
+    assert "tests NOT RUN" in result.summary and "tests ok" not in result.summary
+    assert events(repo, "gate_result")[-1]["tests_run"] is False
     assert "tests unavailable → lint + review only" in decisions(repo)
 
 
@@ -191,6 +194,7 @@ def test_nonzero_exit_without_failures_fails(tmp_path):
     info = make_info(commands={"test": JEST_LIKE, "lint": ""})
     result = run_gates(run, make_task(), info, base)
     assert not result.ok and not result.tests_ok and "exit code 1" in result.output
+    assert result.tests_run and "tests FAILED" in result.summary
 
 
 def test_unnamed_failures_cannot_be_matched_to_the_baseline(tmp_path):
@@ -234,3 +238,63 @@ def test_schema_change_reruns_the_database_steps(tmp_path):
     for path in ("apps/api/src/db/schema.ts", "apps/api/drizzle/0003_add.sql", "packages/db/migrations/x.ts"):
         assert SCHEMA_PATH.search(path), path
     assert not SCHEMA_PATH.search("apps/web/src/pages/Counter.tsx")
+
+
+# ------------------------------------------------------------------ empty files are not work
+
+def test_only_empty_new_files_are_no_real_change(tmp_path):
+    """The real failure: placeholders the coder never filled were merged as a finished task."""
+    run, repo, _ = make_run(tmp_path)
+    base = head(repo)
+    write(repo, "plan/solver.py", "")
+    write(repo, "plan/__init__.py", "")
+    result = run_gates(run, make_task(), make_info(tests_available=False), base)
+    assert not result.ok and result.summary == "no real change"
+    assert "plan/solver.py" in result.output
+
+
+def test_a_new_empty_file_next_to_real_work_fails(tmp_path):
+    run, repo, _ = make_run(tmp_path)
+    base = head(repo)
+    write(repo, "calc.py", MUL_CODE)
+    write(repo, "test_mul.py", MUL_TEST)
+    write(repo, "helpers.py", " \n\n")
+    result = run_gates(run, make_task(), make_info(), base)
+    assert not result.ok and "helpers.py" in result.output and "empty" in result.output
+    assert "empty files: helpers.py" in result.summary
+
+
+def test_empty_marker_files_are_fine(tmp_path):
+    run, repo, _ = make_run(tmp_path)
+    base = head(repo)
+    write(repo, "calc.py", MUL_CODE)
+    write(repo, "test_mul.py", MUL_TEST)
+    for name in ("pkg/__init__.py", "data/.gitkeep", "pkg/py.typed"):
+        write(repo, name, "")
+    assert run_gates(run, make_task(), make_info(), base).ok
+
+
+def test_emptying_an_existing_file_fails(tmp_path):
+    run, repo, _ = make_run(tmp_path)
+    base = head(repo)
+    write(repo, "README.md", "")
+    write(repo, "calc.py", MUL_CODE)
+    result = run_gates(run, make_task(no_test=True), make_info(), base)
+    assert not result.ok and "README.md" in result.output
+
+
+def test_deleting_a_file_is_a_real_change(tmp_path):
+    run, repo, _ = make_run(tmp_path)
+    base = head(repo)
+    (repo / "README.md").unlink()
+    assert run_gates(run, make_task(no_test=True), make_info(), base).ok
+
+
+def test_a_test_command_that_runs_nothing_is_not_tests_ok(tmp_path):
+    run, repo, _ = make_run(tmp_path)
+    base = head(repo)
+    write(repo, "calc.py", MUL_CODE)
+    write(repo, "test_mul.py", MUL_TEST)
+    for command in ("", 'python -c "print(\'nothing to do\')"'):
+        result = run_gates(run, make_task(), make_info(commands={"test": command, "lint": ""}), base)
+        assert not result.tests_run and "tests NOT RUN" in result.summary, command

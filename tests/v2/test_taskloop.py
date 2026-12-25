@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from tests.v2.fake_engine import FakeEngine
 from tests.v2.fake_github import FakeGitHub
 from tests.v2.taskloop_helpers import (MUL_CODE, MUL_TEST, decisions, events, head, make_info, make_run,
@@ -121,13 +123,20 @@ def test_review_changes_then_rework_then_approve(tmp_path):
     assert "_checked" in (repo / "calc.py").read_text(encoding="utf-8")
 
 
-def test_review_still_unhappy_after_reworks_merges_with_decision(tmp_path):
-    run, repo, _ = make_run(tmp_path, {"review": [CHANGES, CHANGES]})
-    rework = {"calc.py": MUL_CODE + "\n# reworked\n"}
-    status = run_task(run, make_task(), FakeEngine({"T01": [GOOD_EDIT, rework]}), make_info(),
-                      run.integration_branch, None)
-    assert status == "done"
-    assert "still requests changes" in decisions(repo)
+def test_review_still_unhappy_after_the_reworks_fails_the_task(tmp_path):
+    settings = Settings()
+    settings.limits.review_reworks = 2
+    run, repo, reviewer = make_run(tmp_path, {"review": [CHANGES] * 3}, settings=settings)
+    before = head(repo, run.integration_branch)
+    reworks = [{"calc.py": MUL_CODE + f"\n# rework {n}\n"} for n in (1, 2)]
+    task = make_task()
+    engine = FakeEngine({"T01": [GOOD_EDIT, *reworks]})
+    status = run_task(run, task, engine, make_info(), run.integration_branch, None, tasks=[task])
+    assert status == "failed" and len(reviewer.calls) == 3 and len(engine.calls) == 3
+    assert head(repo, run.integration_branch) == before and tree_is_clean(repo)
+    assert "still requests changes after 2 rework(s)" in decisions(repo)
+    notes = json.loads((repo / "factory-logs/tasks.json").read_text(encoding="utf-8"))[0]["notes"]
+    assert "still requests changes" in notes and "mul must reject strings" in notes and "VERDICT" not in notes
 
 
 def test_failing_task_leaves_integration_branch_untouched(tmp_path):
@@ -241,3 +250,81 @@ def test_task_with_nothing_left_to_change_is_done_without_a_commit(tmp_path):
     assert "no changes needed" in decisions(repo)
     assert git(["rev-parse", "--abbrev-ref", "HEAD"], repo) == run.integration_branch
     assert head(repo, run.integration_branch) == before
+
+
+# ------------------------------------------------------------------ "done" needs real, verified work
+
+TRUNCATED, ASKED = {"truncated": True}, {"asked_questions": True}
+
+
+def one_attempt():
+    settings = Settings()
+    settings.limits.task_attempts = 1
+    return settings
+
+
+@pytest.mark.parametrize("flags", [TRUNCATED, ASKED, {"completed": False}, {"ok": False}])
+def test_an_unclean_edit_without_changes_is_never_done(tmp_path, flags):
+    run, repo, _ = make_run(tmp_path, settings=one_attempt())
+    status = run_task(run, make_task(), FakeEngine({"T01": [({}, flags)]}), make_info(), run.integration_branch, None)
+    assert status == "failed" and "no changes needed" not in decisions(repo)
+
+
+@pytest.mark.parametrize("flags, told", [(TRUNCATED, "cut off"), (ASKED, "Nobody can answer questions")])
+def test_unfinished_edits_get_specific_feedback(tmp_path, flags, told):
+    run, repo, _ = make_run(tmp_path, {"review": [APPROVE]})
+    engine = FakeEngine({"T01": [({}, flags), GOOD_EDIT]})
+    assert run_task(run, make_task(), engine, make_info(), run.integration_branch, None) == "done"
+    assert told in engine.calls[1][1]
+
+
+def test_a_truncated_edit_with_files_is_continued_not_merged(tmp_path):
+    run, repo, reviewer = make_run(tmp_path, {"review": [APPROVE]})
+    engine = FakeEngine({"T01": [(GOOD_EDIT, TRUNCATED), {"calc.py": MUL_CODE + "\n# finished\n"}]})
+    assert run_task(run, make_task(), engine, make_info(), run.integration_branch, None) == "done"
+    assert len(engine.calls) == 2 and len(reviewer.calls) == 1
+    assert "are kept" in engine.calls[1][1]
+    assert (repo / "test_mul.py").is_file() and "# finished" in (repo / "calc.py").read_text(encoding="utf-8")
+
+
+def test_unfinished_edit_keeps_the_earlier_gate_failures_in_the_feedback(tmp_path):
+    run, _, _ = make_run(tmp_path, {"review": [APPROVE]})
+    engine = FakeEngine({"T01": [{"calc.py": MUL_CODE}, ({}, TRUNCATED), {"test_mul.py": MUL_TEST}]})
+    assert run_task(run, make_task(), engine, make_info(), run.integration_branch, None) == "done"
+    assert "cut off" in engine.calls[2][1] and "no test was added" in engine.calls[2][1]
+
+
+def test_empty_files_are_never_merged(tmp_path):
+    run, repo, reviewer = make_run(tmp_path, settings=one_attempt())
+    before = head(repo, run.integration_branch)
+    engine = FakeEngine({"T01": [{"solver.py": "", "test_solver.py": ""}]})
+    status = run_task(run, make_task(), engine, make_info(tests_available=False), run.integration_branch, None)
+    assert status == "failed" and reviewer.calls == [] and head(repo, run.integration_branch) == before
+
+
+def test_only_reverted_edits_are_not_nothing_to_do(tmp_path):
+    run, _, _ = make_run(tmp_path, settings=one_attempt())
+    for edit in ({"go.sum": "x\n"}, {"test_calc.py": "def test_add():\n    pass\n"}):
+        assert run_task(run, make_task(), FakeEngine({"T01": [edit]}), make_info(), run.integration_branch, None) == "failed"
+
+
+def test_no_reviewer_and_no_tests_fails_the_task(tmp_path):
+    run, repo, _ = make_run(tmp_path, {})  # no review reply: the reviewer call raises
+    task = make_task()
+    status = run_task(run, task, FakeEngine({"T01": [GOOD_EDIT]}), make_info(tests_available=False),
+                      run.integration_branch, None)
+    assert status == "failed" and "nothing has verified" in task.notes
+
+
+def test_coder_and_pr_see_the_criterion_text(tmp_path):
+    run, _, _ = make_run(tmp_path, {"review": [APPROVE]})
+    run.save("02-spec.md", "## Acceptance criteria\n1. AC1: mul(2, 3) returns 6\n")
+    engine, github = FakeEngine({"T01": [GOOD_EDIT]}), FakeGitHub()
+    assert run_task(run, make_task(acs=["AC1"]), engine, make_info(), run.integration_branch, github) == "done"
+    body = next(c[4] for c in github.calls if c[0] == "open_pr")
+    assert "- AC1: mul(2, 3) returns 6" in engine.calls[0][1] and "- AC1: mul(2, 3) returns 6" in body
+
+
+def test_instructions_demand_autonomy_and_complete_files():
+    text = build_instructions(make_task(), make_info(), "")
+    assert "never ask questions" in text and "complete implementation" in text
