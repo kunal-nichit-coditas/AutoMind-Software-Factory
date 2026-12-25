@@ -39,6 +39,11 @@ Edit `factory.toml`, or use the Setup page (step 3), which writes the same file:
   token goes in `.env` as `FACTORY_TOKEN` and is sent as `Authorization: Bearer <token>`.
 - **Time**: `[limits] deadline_minutes` = minutes from Start to your hard stop, minus about 15. After it the factory
   starts no new task and delivers what is done. `max_tasks` caps the plan (default 8).
+- **Output cap**: `max_tokens` per provider or role (default 32000 for the coder, 16000 for the others) stops a
+  runaway reply. After a cut-off reply the coder retries with diffs and the next provider.
+- **Reviewer**: give `[models.reviewer]` another model than the coder's, so that the review is independent.
+- **Pull requests**: `[git] use_github_prs = true` opens a PR per task, waits for its CI checks and squash-merges it.
+  A task whose checks fail is never merged.
 
 ## 3. Start a run
 
@@ -58,6 +63,9 @@ python automind.py run --repo <git-url|path> --problem <file|text|url> --ui --au
 ```
 
 The repo is cloned into `workspaces/<name>/`. Its working tree must be clean.
+
+**Interrupted?** Start it again with the same repo and problem: a crashed, stopped or killed run continues with its open
+tasks (`--fresh` starts from zero). Windows is kept awake during a run, but not when you close the lid.
 
 ## 4. While it runs
 
@@ -85,15 +93,17 @@ Final status: `DONE` (all acceptance criteria met), `PARTIAL`, `FAILED`, `BLOCKE
 Every task passes, before it is merged:
 
 1. **Protected paths**: files outside the task's list, lockfiles and test-runner configs are put back.
-2. **A real change**: an empty change is accepted only when earlier tasks already covered the task.
+2. **A real change**: empty files, cut-off replies and questions instead of code never count as work. No change at all
+   is accepted only when the coder finished normally and earlier tasks already covered the task.
 3. **Lint, typecheck and build**, compared with the baseline taken before any change.
 4. **Tests**: no new failures and no tests removed compared with the baseline; existing test files are read-only;
-   new behaviour needs a new or changed test.
+   new behaviour needs a new or changed test. When the tests do not start, the factory tries to repair the install and
+   test commands (a strict allowlist); if they still do not run, reports say NOT RUN and the run is never `DONE`.
 5. **Project standards** (`standards/*.md`, optional).
-6. **AI review**, with one rework round.
+6. **AI review**, with up to two rework rounds. Work the reviewer still rejects is not merged.
 
-At the end, **Accept** checks every acceptance criterion against the code and the test run, and adds up to two
-follow-up tasks for any criterion that is not met.
+At the end, **Accept** checks every acceptance criterion against the code and the test run, and adds up to three
+focused follow-up tasks for criteria that are not met.
 
 ## 7. Other commands
 
@@ -113,6 +123,7 @@ python -m pytest -q                                 # the factory's own tests
 | `npm` / `pnpm` 401 on a private package | the token in `~/.npmrc` is missing or expired; `npm whoami --registry <url>` |
 | "all providers exhausted" | every model endpoint failed at once; the factory retries after `cooldown_s`; add a fallback |
 | A run refuses to start | the clone in `workspaces/` has uncommitted changes: commit or discard them |
+| "tests NOT RUN" | read `factory-logs/baseline/test.txt`; fix the setup or set `[commands]` in `factory.toml` |
 | Want to stop | Ctrl+C in the terminal: the run record is committed and the repo returns to `main` |
 
 More detail: [LEARN.md](LEARN.md) (how it works) and [REHEARSAL.md](REHEARSAL.md) (a rehearsal checklist).
