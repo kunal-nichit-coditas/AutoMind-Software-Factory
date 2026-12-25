@@ -46,6 +46,10 @@ MIN_TIMEOUT_S = 60
 # A request cut by the adaptive limit is retried once with the full timeout_s before it counts as a failure,
 # so a learned limit can never take a healthy provider out of rotation. Single-provider roles always use timeout_s.
 ANNOUNCE_CHANGE = 0.2  # a change of the effective timeout by more than 20 % is logged as a decision
+CAP_FIELDS = ("max_tokens", "max_completion_tokens")  # the two names of the output cap in a completion request
+# A provider that cannot take our output cap answers one of these statuses with one of these words in the error.
+CAP_REFUSED_STATUSES = (400, 413, 422)
+CAP_REFUSED_WORDS = (*CAP_FIELDS, "context length", "context_length", "request too large")
 
 
 def classify(status: int, headers, body_text: str) -> str:
@@ -165,7 +169,9 @@ class UsageProxy:
         self._lock = threading.Lock()
         self._down: dict[str, tuple[float, str]] = {}  # provider name -> (unavailable until, reason)
         self._active = {role: chain[0].name for role, chain in self.chains.items()}
+        self._order = dict(self.chains)  # role -> providers in the order to try; use_backup() rotates it
         self._all_down_said: set[str] = set()
+        self._cap_refused_said: set[tuple[str, str]] = set()  # (role, provider) that refused our output cap
         self._latencies: dict[tuple[str, str], deque] = {}  # (role, provider) -> recent successful seconds
         self._announced: dict[tuple[str, str], float] = {}  # (role, provider) -> the effective timeout last logged
         self._server: ThreadingHTTPServer | None = None
@@ -197,6 +203,29 @@ class UsageProxy:
             self._server.shutdown()
             self._server.server_close()
             self._server = None
+
+    def use_backup(self, role: str) -> str | None:
+        """Send the role's next requests to the next available provider after its active one; returns its name.
+
+        For a caller whose reply was useless although the provider is up (e.g. cut off at the output cap).
+        The skipped provider stays available: last in line for this role, unchanged for the others. The new
+        order lasts until the next use_backup(). None, and no change, when no other provider is usable.
+        """
+        usable = {p.name for p in self.chains.get(role, []) if self.key_lookup(p.key_env)}
+        with self._lock:
+            order = self._order.get(role, [])
+            names = [p.name for p in order]
+            previous = self._active.get(role)
+            at = names.index(previous) if previous in names else 0
+            now = time.monotonic()
+            name = next((n for n in names[at + 1:] + names[:at]
+                         if n in usable and self._down.get(n, (0.0, ""))[0] <= now), None)
+            if name is None:
+                return None
+            self._order[role] = order[at + 1:] + order[:at + 1]
+            self._active[role] = name
+        self._say_switch(role, previous, name, f"backup requested instead of {previous}")
+        return name
 
     def client_timeout(self, role: str) -> float:
         """How long a client should wait for one request: every provider in the chain may be tried.
@@ -252,13 +281,24 @@ class UsageProxy:
         """One upstream call under the adaptive limit. A timeout under a limit tighter than timeout_s is
         retried once with the full timeout_s; a success (either way) teaches the limit its latency."""
         limit = self.effective_timeout(provider, role)
+        cap = provider.output_cap(role)
         started = time.monotonic()
-        result = self._call(provider, key, request, limit)
+        result = self._call(provider, key, request, limit, cap)
+        if _cap_refused(result[0], result[1]) and _request_body(request, provider, cap) != _request_body(request, provider):
+            with self._lock:
+                say = (role, provider.name) not in self._cap_refused_said
+                self._cap_refused_said.add((role, provider.name))
+            if say:
+                self.log.emit("decision", text=f"output cap {cap} refused ({role}/{provider.name}) → sending without it; "
+                                               f"set max_tokens for this provider: {_short(result[1])}")
+            cap = 0
+            started = time.monotonic()
+            result = self._call(provider, key, request, limit, cap)
         if result[0] is None and _timed_out(result[4]) and limit < provider.timeout_s:
             self.log.emit("decision", text=f"adaptive timeout too tight ({role}/{provider.name}) → "
                                            f"retrying with {provider.timeout_s} s")
             started = time.monotonic()
-            result = self._call(provider, key, request, provider.timeout_s)
+            result = self._call(provider, key, request, provider.timeout_s, cap)
         if result[0] == 200 and request["counts_usage"]:
             self._learn_latency(role, provider, time.monotonic() - started)
         return result
@@ -310,15 +350,17 @@ class UsageProxy:
         return self._send(handler, *last)
 
     def _pick(self, role: str, tried: set[str]) -> ModelRole | None:
-        """The first available provider of the role's chain not yet tried; announces a change of provider."""
-        chain = self.chains[role]
-        for index, provider in enumerate(chain):
+        """The first available provider in the role's order not yet tried; announces a change of provider."""
+        primary, order = self.chains[role][0], self._order[role]
+        for provider in order:
             if provider.name in tried:
                 continue
-            if index > 0 and not self.key_lookup(provider.key_env):
+            if provider is not primary and not self.key_lookup(provider.key_env):
                 self._mark_down(provider, math.inf, f"key {provider.key_env} not set", skipped=True)
                 continue
             with self._lock:
+                if self._order[role] is not order:  # use_backup() was called meanwhile: start over with its order
+                    break
                 now = time.monotonic()
                 if self._down.get(provider.name, (0.0, ""))[0] > now:
                     continue
@@ -327,10 +369,15 @@ class UsageProxy:
                 down_until, why = self._down.get(previous, (0.0, ""))
                 reason = why if down_until > now else f"{provider.name} available again"
             if previous != provider.name:
-                self.log.emit("decision", text=f"provider switch ({role}): {previous} → {provider.name} — {reason}")
-                self.log.emit("provider_switched", role=role, **{"from": previous, "to": provider.name}, reason=reason)
+                self._say_switch(role, previous, provider.name, reason)
             return provider
-        return None
+        else:
+            return None
+        return self._pick(role, tried)
+
+    def _say_switch(self, role: str, previous: str, name: str, reason: str) -> None:
+        self.log.emit("decision", text=f"provider switch ({role}): {previous} → {name} — {reason}")
+        self.log.emit("provider_switched", role=role, **{"from": previous, "to": name}, reason=reason)
 
     def _mark_down(self, provider: ModelRole, seconds: float, reason: str, skipped: bool = False) -> None:
         """Take a provider out of rotation for `seconds` (math.inf: for the rest of the run)."""
@@ -393,12 +440,9 @@ class UsageProxy:
             time.sleep(delay)
         raise AssertionError("unreachable: the last try always returns")
 
-    def _call(self, provider: ModelRole, key: str, request: dict, timeout: float):
+    def _call(self, provider: ModelRole, key: str, request: dict, timeout: float, cap: int = 0):
         """One upstream HTTP call: (status, data, content_type, headers, None) or (None, ..., error)."""
-        body = request["body"]
-        payload = request["json"]
-        if isinstance(payload, dict) and payload.get("model") not in (None, provider.model):
-            body = json.dumps({**payload, "model": provider.model}).encode()  # the backup's own model name
+        body = _request_body(request, provider, cap)
         headers = {"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT}
         if request["content_type"]:
             headers["Content-Type"] = request["content_type"]
@@ -432,17 +476,26 @@ class UsageProxy:
         if not model and isinstance(request_json, dict):
             model = request_json.get("model")
         extra = {}
+        finish_reason = _finish_reason(response_json) if status == 200 else None
+        if finish_reason:
+            extra["finish_reason"] = finish_reason
+        if finish_reason == "length":
+            extra["truncated"] = True
         if counted:  # some open-weight endpoints report ~1 completion token for long replies: estimate instead
             content = _reply_content(response_json)
             completion = usage.get("completion_tokens")
             if isinstance(completion, int) and completion < 5 and len(content) > 200:
-                extra = {"completion_tokens_est": len(content) // 4, "usage_estimated": True}
+                extra.update(completion_tokens_est=len(content) // 4, usage_estimated=True)
         self.log.emit(
             "llm_usage", role=role, provider=provider.name, model=model, status=status, seconds=seconds,
             prompt_tokens=usage.get("prompt_tokens") if counted else None,
             completion_tokens=usage.get("completion_tokens") if counted else None,
             **extra,
         )
+        if finish_reason == "length":
+            tokens = (usage.get("completion_tokens") if counted else None) or "unknown"
+            self.log.emit("decision", text=f"reply cut off at the output limit ({role}/{provider.name}): "
+                                           f"{tokens} output tokens in {seconds:.0f} s")
 
     @staticmethod
     def _send(handler: BaseHTTPRequestHandler, status: int, data: bytes, content_type: str | None) -> None:
@@ -458,6 +511,28 @@ class UsageProxy:
     @classmethod
     def _reply(cls, handler: BaseHTTPRequestHandler, status: int, payload: dict) -> None:
         cls._send(handler, status, json.dumps(payload).encode(), "application/json")
+
+
+def _request_body(request: dict, provider: ModelRole, cap: int = 0) -> bytes:
+    """The body to send: the provider's own model name, and at most `cap` output tokens (0: as the client asked).
+
+    Untouched bytes when nothing changes; only JSON completion requests get a cap.
+    """
+    payload = request["json"]
+    if not isinstance(payload, dict):
+        return request["body"]
+    changes = {}
+    if payload.get("model") not in (None, provider.model):
+        changes["model"] = provider.model
+    if cap and request["counts_usage"]:
+        asked = {name: payload[name] for name in CAP_FIELDS if payload.get(name) is not None} or {"max_tokens": math.inf}
+        changes.update({name: cap for name, value in asked.items()
+                        if isinstance(value, (int, float)) and value > cap})
+    return json.dumps({**payload, **changes}).encode() if changes else request["body"]
+
+
+def _cap_refused(status: int | None, data: bytes) -> bool:
+    return status in CAP_REFUSED_STATUSES and any(word.encode() in data.lower() for word in CAP_REFUSED_WORDS)
 
 
 def _timed_out(error) -> bool:
@@ -507,6 +582,14 @@ def _reply_content(response_json) -> str:
         return response_json["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError):
         return ""
+
+
+def _finish_reason(response_json) -> str | None:
+    """Why the first choice ended ("stop", "length", ...), or None when the response does not say."""
+    try:
+        return response_json["choices"][0]["finish_reason"]
+    except (KeyError, IndexError, TypeError):
+        return None
 
 
 def _parse_json(raw: bytes):

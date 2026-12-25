@@ -14,6 +14,9 @@ key_env = "OPENWEIGHT_API_KEY"
 edit_format = "diff"        # Aider edit format: diff | whole | ...
 price_in_per_m = 0.0        # USD per million input tokens (for cost reporting)
 price_out_per_m = 0.0       # USD per million output tokens
+# max_tokens = 16000        # output cap per request. Not set: 32000 for the coder, 16000 for the other roles.
+#                           # Stops a runaway reply (seen: 131072 tokens, 280 s, no result). Reasoning counts too,
+#                           # so do not go much lower. 0 = send no cap. Set it for providers with a lower maximum.
 
 # Rehearsal with Gemma 4 via the Gemini API (free, open-weight). Replace [models.default] above with:
 # [models.default]
@@ -46,6 +49,8 @@ price_out_per_m = 0.0       # USD per million output tokens
 # model = "qwen/qwen3-32b"
 # key_env = "GROQ_API_KEY"
 # reasoning_tag = "think"
+# max_tokens = 16000          # per provider; a [models.<role>] value overrides it for the role's first provider,
+#                             # each backup uses its own
 #
 # [providers.openrouter]      # example: a ":free" open-weight model on OpenRouter
 # base_url = "https://openrouter.ai/api/v1"
@@ -82,11 +87,16 @@ price_out_per_m = 0.0       # USD per million output tokens
 # model = "your-coder-model"
 # key_env = "OPENWEIGHT_API_KEY"
 # edit_format = "diff"
-#
+# max_tokens = 32000
+
+# An independent reviewer (recommended): a different model from another provider than the coder's. A model that
+# reviews its own code tends to repeat its own blind spots; another one catches more. The factory prints a warning
+# at the start when both roles use the same model.
 # [models.reviewer]
-# base_url = "https://api.groq.com/openai/v1"
+# base_url = "https://openrouter.ai/api/v1"    # the coder above uses Groq
 # model = "your-reviewer-model"
-# key_env = "OPENWEIGHT_API_KEY"
+# key_env = "OPENROUTER_API_KEY"
+# (or, with [providers.*] blocks: provider = "openrouter" and fallbacks = ["groq"])
 
 # Optional overrides of the auto-detected commands. Blank means detect.
 [commands]
@@ -110,6 +120,9 @@ poll_url = ""
 [git]
 merge_final = true
 use_github_prs = false   # tasks are merged into main locally with the factory's own git name, then pushed
+squash = true            # with use_github_prs: merge each pull request as one commit
+wait_for_checks = true   # with use_github_prs: merge only once the pull request's CI checks have finished
+checks_timeout_s = 900   # the longest wait for those checks
 
 # Project standards (see standards/README.md); dir is relative to the factory folder.
 [standards]
@@ -119,7 +132,7 @@ enabled = true
 [limits]
 max_tasks = 8
 task_attempts = 3
-review_reworks = 1
+review_reworks = 2       # times the coder may rework a task after the AI review asks for changes
 deadline_minutes = 150
 
 [timeouts]
