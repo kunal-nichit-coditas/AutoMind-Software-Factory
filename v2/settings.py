@@ -6,6 +6,10 @@ from typing import Callable
 
 ROLES = ("scout", "planner", "coder", "reviewer")  # the model roles a run uses
 DEFAULT_TIMEOUT_S = 600  # per model request, unless a provider sets timeout_s
+# Output cap per request, unless a provider or role sets max_tokens. Reasoning models spend the same budget on
+# their reasoning, so much lower values cut good replies; without any cap a runaway reply costs 131k tokens.
+CODER_MAX_TOKENS = 32_000
+DEFAULT_MAX_TOKENS = 16_000
 
 
 @dataclass
@@ -21,6 +25,13 @@ class ModelRole:
     timeout_s: int = DEFAULT_TIMEOUT_S  # per-request timeout (raise it for slow open-weight models)
     cooldown_s: int = 300  # after 5xx/timeouts persist, the provider is tried again after this (quota: own rules)
     name: str = ""  # provider name shown in events: the [providers.<name>] key, or the role for inline configs
+    max_tokens: int | None = None  # output cap per request; 0: send none; None (not set): the role's default
+
+    def output_cap(self, role: str) -> int:
+        """The output cap for one of `role`'s requests to this provider; 0 means none is sent."""
+        if self.max_tokens is None:
+            return CODER_MAX_TOKENS if role == "coder" else DEFAULT_MAX_TOKENS
+        return max(self.max_tokens, 0)
 
 
 @dataclass
@@ -40,6 +51,9 @@ class InboxSettings:
 class GitSettings:
     merge_final: bool = True
     use_github_prs: bool = True
+    squash: bool = True  # merge a pull request as one commit
+    wait_for_checks: bool = True  # merge only once the pull request's CI checks have finished
+    checks_timeout_s: int = 900  # the longest wait for those checks
 
 
 @dataclass
@@ -60,7 +74,7 @@ class NpmSettings:
 class Limits:
     max_tasks: int = 8
     task_attempts: int = 3
-    review_reworks: int = 1
+    review_reworks: int = 2
     deadline_minutes: int = 150
 
 

@@ -44,7 +44,7 @@ PRIMARY, BACKUP = "primary", "backup"  # the [providers.*] names the page manage
 # [models.default] fields that the page's provider replaces (inline values would override the provider's).
 PROVIDER_FIELDS = ("base_url", "model", "key_env", "timeout_s", "reasoning_tag", "edit_format")
 # Provider fields the page does not edit: moved from an inline [models.default] (or its old provider) to primary.
-CARRIED_FIELDS = ("price_in_per_m", "price_out_per_m", "cooldown_s")
+CARRIED_FIELDS = ("price_in_per_m", "price_out_per_m", "cooldown_s", "max_tokens")
 
 
 class Invalid(ValueError):

@@ -122,7 +122,7 @@ def test_streaming_request_forwarded_with_unknown_tokens(setup):
     request = urllib.request.Request(proxy.url_for("coder") + "/chat/completions?x=1", data=body,
                                      headers={"Content-Type": "application/json"}, method="POST")
     urllib.request.urlopen(request).read()
-    assert upstream.seen[0]["body"] == body
+    assert json.loads(upstream.seen[0]["body"]) == {**json.loads(body), "max_tokens": 32000}  # only the cap added
     assert upstream.seen[0]["path"] == "/v1/chat/completions?x=1"
     usage = [e for e in log.since(0) if e["type"] == "llm_usage"][0]
     assert usage["prompt_tokens"] is None and usage["completion_tokens"] is None

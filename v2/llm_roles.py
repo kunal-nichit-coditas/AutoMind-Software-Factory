@@ -2,10 +2,15 @@
 import openai
 
 import llm
-from v2.reasoning import strip_reasoning
+from v2.reasoning import REASONING_TAGS, strip_reasoning
 from v2.usage_proxy import UsageProxy
 
 OVERLOAD_STATUSES = (500, 502, 503, 504)
+OPENING_TAGS = tuple(f"<{tag}>" for tag in REASONING_TAGS.split("|"))
+
+
+class CutOff(llm.Overloaded):
+    """The reply hit the output cap before any answer was written. Retried like an overloaded model."""
 
 
 def make_role_ask(proxy: UsageProxy, role: str, model: str) -> llm.Ask:
@@ -25,6 +30,11 @@ def make_role_ask(proxy: UsageProxy, role: str, model: str) -> llm.Ask:
             if error.status_code in OVERLOAD_STATUSES:
                 raise llm.Overloaded(f"model overloaded ({role}): HTTP {error.status_code}") from None
             raise
-        return strip_reasoning(response.choices[0].message.content or "")
+        choice = response.choices[0]
+        text = strip_reasoning(choice.message.content or "")
+        # strip_reasoning keeps an unclosed leading tag only when nothing follows it: reasoning, no answer
+        if choice.finish_reason == "length" and (not text or text.lower().startswith(OPENING_TAGS)):
+            raise CutOff(f"reply cut off at the output cap before any answer ({role}); see max_tokens")
+        return text
 
     return ask

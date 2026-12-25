@@ -751,3 +751,48 @@ def test_ctrl_c_while_preparing_the_repo_says_no_run_started(ui_cli, paths, tmp_
     assert automind.main(["ui", "--no-browser", "--config", str(paths["config"])]) == 130
     out = capsys.readouterr().out
     assert "Stopped before the run started." in out and automind.INTERRUPTED not in out
+
+
+# ---------------------------------------------------------------- output cap, same-model note, keep awake
+
+@pytest.mark.parametrize("before", [
+    '[models.default]\nbase_url = "http://old/v1"\nmodel = "old"\nkey_env = "OLD"\nmax_tokens = 9000\n',
+    '[providers.gemma]\nbase_url = "http://old/v1"\nmodel = "old"\nkey_env = "OLD"\nmax_tokens = 9000\n'
+    '[models.default]\nprovider = "gemma"\n'])
+def test_save_keeps_the_output_cap(site, paths, before):
+    paths["config"].write_text(before, encoding="utf-8")
+    assert post(site[1] + "/api/setup/save", settings_body())[0] == 200
+    assert post(site[1] + "/api/setup/save", settings_body())[0] == 200
+    assert load_settings(paths["config"]).role("coder").max_tokens == 9000
+
+
+@pytest.mark.parametrize("reviewer, warned", [("", True), ('[models.reviewer]\nbase_url = "http://y"\nmodel = "r"\n'
+                                                           'key_env = "K"\n', False)])
+def test_a_real_run_is_kept_awake_and_warns_about_a_shared_model(tmp_path, monkeypatch, capsys, reviewer, warned):
+    import contextlib
+    repo = make_python_repo(tmp_path / "work")
+    toml = tmp_path / "factory.toml"
+    toml.write_text('[models.default]\nbase_url = "http://x"\nmodel = "m"\nkey_env = "K"\n' + reviewer
+                    + "[git]\nuse_github_prs = false\n", encoding="utf-8")
+    monkeypatch.setattr(automind.config, "get_env", lambda name: "set")
+    steps = []
+
+    @contextlib.contextmanager
+    def fake_awake(log=None):
+        steps.append("awake")
+        try:
+            yield
+        finally:
+            steps.append("released")
+
+    def crash(*args, **kwargs):
+        steps.append("run")
+        raise RuntimeError("boom")
+    monkeypatch.setattr(automind, "keep_awake", fake_awake)
+    monkeypatch.setattr(automind, "run_v2", crash)
+    prepared = automind.prepare_run(toml, str(repo), False, lambda: "Add mul")
+    assert ("same model (m)" in capsys.readouterr().out) is warned
+    assert steps == []  # nothing is held before the run starts
+    with pytest.raises(RuntimeError):
+        prepared.execute(None, None)
+    assert steps == ["awake", "run", "released"]
