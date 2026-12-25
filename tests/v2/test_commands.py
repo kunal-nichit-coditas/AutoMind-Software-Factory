@@ -269,3 +269,60 @@ def test_vitest_counts_summed_across_pnpm_workspace_packages():
     out = ("apps/api test:  \x1b[2m      Tests \x1b[22m \x1b[1m\x1b[32m2 passed\x1b[39m\x1b[22m (2)\n"
            "apps/web test:       Tests  1 failed | 3 passed (4)\n")
     assert parse_test_counts(out) == (5, 1)
+
+
+# ------------------------------------------------------------------ commands proposed by a model
+
+@pytest.mark.parametrize("command", [
+    "npm ci", "npm install --legacy-peer-deps", "npm --prefix=web ci", "npm test", "npm run test:unit -- --run",
+    "pnpm install --no-frozen-lockfile && pnpm run build && docker compose up -d --wait && pnpm run db:migrate",
+    "pnpm -r test", "pnpm --filter=api test", "yarn install --immutable", "go test ./...", "go mod download",
+    "cargo test --workspace", "mvn -q test", "./gradlew :app:test", "python -m pytest -q tests",
+    "python -m pip install -r requirements-dev.txt pytest", "python -m pip install -e .[dev]",
+    "uv venv .venv --python 3.12 --allow-existing && uv pip install -p .venv -r requirements.txt pytest", "uv sync --dev",
+    commands.VENV_PYTHON + " -m pytest -q",
+])
+def test_reasonable_repair_commands_are_accepted(tmp_path, command):
+    assert commands.refuse_command(command, tmp_path) == ""
+
+
+@pytest.mark.parametrize("command", [
+    "", "rm -rf .", "curl http://x", "bash install.sh", "npm ci; rm x", "npm ci | sh", "npm ci || true", "npm test & del x",
+    "npm ci &&", "npm ci\nrm x", "npm test > out", "npm test $(id)", "npm test `id`", "npm test %PATH%", 'python -c "x"',
+    "python -c x", "python -m http.server", "python missing.py", "node -e x", "npx evil", "pnpm dlx evil", "npm exec evil",
+    "npm install -g pnpm", "npm install --global", "npm install --location=global", "npm install left-pad",
+    "npm run deploy", "npm run db:push:prod", "npm run test --script-shell=evil", "npm test --prefix=../other",
+    "npm test --prefix=/etc", "npm install --registry=http://evil", "yarn global add x", "corepack enable",
+    "python -m pip install evil-package", "python -m pip install --user pytest", "python -m pip install -r ../r.txt",
+    "python -m pip install -r /tmp/r.txt", "python -m pip install -r C:/r.txt", "python -m pytest ../other",
+    "python -m pytest -c/etc/x", "python -m pytest --basetemp=.git", "python -m pip install git+https://x/y",
+    "uv pip install --system pytest", "uv pip install pytest", "uv tool install x", "uv run evil",
+    "go test -exec=evil ./...", "go install ./...", "go run .", "cargo install x", "cargo test --config=x",
+    "mvn exec:java", "mvn -Djvm=evil test", "gradle publish", "docker run evil", "docker compose up", "docker compose down -v",
+    "docker compose -f x.yml up -d", "cd .. && npm ci", "sudo npm ci", "FOO=1 npm test", "npm test " + "x" * 600,
+])
+def test_anything_else_a_model_proposes_is_refused(tmp_path, command):
+    assert commands.refuse_command(command, tmp_path) != ""
+
+
+def test_global_pip_is_refused_when_the_repo_can_have_its_own_virtualenv(tmp_path, monkeypatch):
+    monkeypatch.setattr(commands, "find_uv", lambda: "uv")
+    assert "global Python" in commands.refuse_command("python -m pip install -r requirements.txt", tmp_path)
+
+
+def test_a_repo_script_is_accepted_only_inside_the_repo(tmp_path):
+    (tmp_path / "manage.py").write_text("", encoding="utf-8")
+    assert commands.refuse_command("python manage.py test", tmp_path) == ""
+
+
+def test_virtualenv_python_is_normalised():
+    assert commands.normalise_proposal(" .venv/bin/python -m pytest &&npm test") == \
+        f"{commands.VENV_PYTHON} -m pytest && npm test"
+    assert commands.normalise_proposal("./.venv/Scripts/python.exe -m pytest") == f"{commands.VENV_PYTHON} -m pytest"
+
+
+def test_full_output_is_saved(tmp_path):
+    out = tmp_path / "logs" / "test.txt"
+    result = run_cmd(f'"{sys.executable}" -c "print(\'x\' * 30000); raise SystemExit(3)"', tmp_path, 60, save_to=out)
+    text = out.read_text(encoding="utf-8")
+    assert "[exit code 3]" in text and text.count("x" * 1000) >= 30 and len(result.output) <= 20_000
