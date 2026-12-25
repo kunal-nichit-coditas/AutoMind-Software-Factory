@@ -28,6 +28,7 @@ from typing import Callable
 import config
 import events
 from factory import positive_float, terminal_question
+from v2.awake import keep_awake
 from v2.engine import AiderEngine
 from v2.inbox import ChangeInbox, submit_to_repo
 from v2.llm_roles import make_role_ask
@@ -78,6 +79,15 @@ def missing_model_config(settings: Settings, config_path: Path) -> str | None:
             return (f"API key {model.key_env} (for role '{role}') is not set. Put it in .env "
                     f"(e.g. OPENWEIGHT_API_KEY=...) or the environment; see {config_path}.")
     return None
+
+
+def same_model_warning(settings: Settings) -> str | None:
+    """A note when the reviewer is the coder's own model: it tends to miss its own mistakes. Not an error."""
+    coder, reviewer = settings.role("coder"), settings.role("reviewer")
+    if coder.model.lower() != reviewer.model.lower():
+        return None
+    return (f"Warning: the coder and the reviewer use the same model ({coder.model}), so the review is not "
+            "independent. Give [models.reviewer] another provider (see factory.example.toml).")
 
 
 def looks_like_a_missing_folder(repo: str) -> bool:
@@ -156,18 +166,22 @@ def prepare_run(config_path: Path, repo_arg: str, fork: bool, get_problem: Calla
     if branch.startswith("automind/"):
         raise RunRefused(f"{repo} is on the factory branch {branch}; check out the default branch first "
                          "(e.g. git checkout main) so the new run does not build on top of an old one.")
+    warning = same_model_warning(settings)
+    if warning:
+        print(warning, flush=True)
 
     def execute(human, on_run_created) -> str:
         proxy = UsageProxy({role: settings.chain(role) for role in ROLES}, events.EventLog(None, echo=False))
-        proxy.start()
-        try:
-            asks = {role: make_role_ask(proxy, role, settings.role(role).model) for role in ROLES}
-            github = GitHub() if settings.git.use_github_prs else None
-            return run_v2(repo, problem, settings, asks, AiderEngine(settings, proxy), github,
-                          human=human, reporter=make_reporter(settings), proxy=proxy,
-                          change_url=change_url, on_run_created=on_run_created)
-        finally:
-            proxy.stop()
+        with keep_awake(print):
+            proxy.start()
+            try:
+                asks = {role: make_role_ask(proxy, role, settings.role(role).model) for role in ROLES}
+                github = GitHub() if settings.git.use_github_prs else None
+                return run_v2(repo, problem, settings, asks, AiderEngine(settings, proxy), github,
+                              human=human, reporter=make_reporter(settings), proxy=proxy,
+                              change_url=change_url, on_run_created=on_run_created)
+            finally:
+                proxy.stop()
 
     return PreparedRun(repo, problem, settings, execute)
 
