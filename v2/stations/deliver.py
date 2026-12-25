@@ -299,7 +299,10 @@ def _final_pr(run: RunV2, status: str, default: str, github: GitHub | None) -> d
     body = (run.factory_dir / "REPORT.md").read_text(encoding="utf-8")[:PR_BODY_CHARS]
     try:
         if run.settings.git.merge_final:
-            return integrate(run.repo, run.integration_branch, default, title, body, github)
+            # every task is one commit already: keep them, never squash the whole run into one
+            return integrate(run.repo, run.integration_branch, default, title, body, github, squash=False,
+                             wait_for_checks=run.settings.git.wait_for_checks,
+                             checks_timeout_s=run.settings.git.checks_timeout_s)
         if github is not None and github.available(run.repo):
             github.push(run.repo, default)
             github.push(run.repo, run.integration_branch)

@@ -2,7 +2,7 @@
 
     python automind.py ui [--config factory.toml] [--port 8765] [--no-browser]
     python automind.py run --repo <git URL or path> --problem <file|URL|text> [--fork] [--config factory.toml]
-                           [--ui [--port 8765] [--no-browser]] [--auto] [--fake]
+                           [--ui [--port 8765] [--no-browser]] [--auto] [--fresh] [--fake]
     python automind.py change-request --repo <path> "also support division"
     python automind.py replay <repo>/factory-logs [--ui] [--speed 2]
 
@@ -35,6 +35,7 @@ from v2.llm_roles import make_role_ask
 from v2.metrics import metrics
 from v2.orchestrator import run_v2
 from v2.reporter import Reporter
+from v2.resume import find_interrupted
 from v2.repo import GitError, GitHub, current_branch, git, prepare_workspace
 from v2.runctx2 import RunV2
 from v2.settings import ROLES, Settings, load_settings
@@ -113,7 +114,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
     try:
         prepared = prepare_run(Path(args.config), args.repo, args.fork, lambda: read_problem(args.problem),
-                               args.change_url)
+                               args.change_url, resume=not args.fresh)
     except RunRefused as error:
         print(error)
         return 2
@@ -134,11 +135,12 @@ class PreparedRun:
 
 
 def prepare_run(config_path: Path, repo_arg: str, fork: bool, get_problem: Callable[[], str],
-                change_url: str = "") -> PreparedRun:
+                change_url: str = "", resume: bool = True) -> PreparedRun:
     """Everything a real run needs before it starts, shared by `run` and the setup page's Start.
 
     Checks the model settings (before the repo is touched), reads the problem, prepares the repo (clone or
-    fork) and refuses a dirty working tree or a factory branch. Raises RunRefused with a readable reason.
+    fork) and refuses a dirty working tree or a factory branch, unless a killed run left it on its task branch and
+    this run continues it. Raises RunRefused with a readable reason.
     """
     try:
         settings = load_settings(config_path)
@@ -158,12 +160,16 @@ def prepare_run(config_path: Path, repo_arg: str, fork: bool, get_problem: Calla
         repo = prepare_workspace(repo_arg, fork, WORKSPACES)
         dirty = uncommitted_changes(repo)
         branch = current_branch(repo)
+        # only on a factory task branch: a dirty default branch may hold a person's work, which is never discarded
+        killed = resume and branch.startswith("automind/task-") and find_interrupted(repo, problem)[0] is not None
     except GitError as error:
         raise RunRefused(f"could not prepare the repo: {error}") from None
-    if dirty:
+    if killed:
+        print(f"Continuing the interrupted run in {repo}; the unfinished task on {branch} is started again.", flush=True)
+    if dirty and not killed:
         raise RunRefused(f"{repo} has uncommitted changes; commit or stash them first "
                          "(the factory cleans the working tree).")
-    if branch.startswith("automind/"):
+    if branch.startswith("automind/") and not killed:
         raise RunRefused(f"{repo} is on the factory branch {branch}; check out the default branch first "
                          "(e.g. git checkout main) so the new run does not build on top of an old one.")
     warning = same_model_warning(settings)
@@ -179,7 +185,7 @@ def prepare_run(config_path: Path, repo_arg: str, fork: bool, get_problem: Calla
                 github = GitHub() if settings.git.use_github_prs else None
                 return run_v2(repo, problem, settings, asks, AiderEngine(settings, proxy), github,
                               human=human, reporter=make_reporter(settings), proxy=proxy,
-                              change_url=change_url, on_run_created=on_run_created)
+                              change_url=change_url, on_run_created=on_run_created, resume=resume)
             finally:
                 proxy.stop()
 
@@ -591,6 +597,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--port", type=int, default=config.UI_PORT, help=f"dashboard port (default {config.UI_PORT})")
     run.add_argument("--no-browser", action="store_true", help="with --ui: do not open a browser window")
     run.add_argument("--auto", action="store_true", help="never ask a human; assume instead")
+    run.add_argument("--fresh", action="store_true",
+                     help="start from zero even when an interrupted run for the same problem could be continued")
     run.add_argument("--fake", action="store_true", help="scripted rehearsal on a practice repo (no models)")
     run.add_argument("--change-url", default="", help="an http(s) URL polled for change requests "
                                                       "(default: [inbox] poll_url in the config)")
